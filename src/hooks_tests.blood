@@ -1,0 +1,284 @@
+namespace snow_under_trees
+
+// IDs here belong only to this SimHost. Production resolves every state.
+priv const GRASS: u32 = 17u32
+priv const WHITE: u32 = 18u32
+priv const LEAF: u32 = 29u32
+priv const LAYER: u32 = 45u32
+priv const ROOF: u32 = 81u32
+priv const ICE: u32 = 19u32
+priv const MUD: u32 = 20u32
+priv const SLAB: u32 = 21u32
+
+priv fn fixture(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) needs { marrow.WorldWrite } {
+    marrow.sim_set_active_state_domain(s, marrow.STATE_DOMAIN_SERVER)
+    marrow.sim_register_block_state(s, GRASS, "minecraft:grass_block[snowy=false]", true, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+    marrow.sim_register_block_state(s, WHITE, "minecraft:grass_block[snowy=true]", false, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+    marrow.sim_register_block_state(s, LAYER, "minecraft:snow[layers=1]", true, 0, 1.0f32, [])
+    marrow.sim_register_block_state(s, LEAF, "orchard:larch[distance=4]", true, 0, 1.0f32, [])
+    marrow.sim_register_block_state(s, ROOF, "test:fake_leaves", true, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+    marrow.sim_register_block_state(s, ICE, "minecraft:ice", true, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+    marrow.sim_register_block_state(s, MUD, "minecraft:mud", true, 0, 1.0f32, [])
+    marrow.sim_register_block_state(s, SLAB, "minecraft:oak_slab[type=bottom]", true, 0, 1.0f32, [])
+    marrow.sim_add_tag(s, marrow.channel_hash("minecraft:leaves"), resource.key_from_bits(marrow.channel_hash("orchard:larch")))
+    marrow.sim_add_tag(s, marrow.channel_hash("minecraft:cannot_support_snow_layer"), resource.key_from_bits(marrow.channel_hash("minecraft:ice")))
+    marrow.sim_add_tag(s, marrow.channel_hash("minecraft:support_override_snow_layer"), resource.key_from_bits(marrow.channel_hash("minecraft:mud")))
+    marrow.sim_set_chunk_loaded(s, 0, -1, 0, true)
+    let ev = marrow.event_context_empty()
+    ev.cx = -1
+    marrow.sim_set_event_context(s, ev)
+    let snowy = marrow.biome_climate_empty()
+    snowy.precipitation = marrow.PRECIP_SNOW
+    snowy.biome_hash = marrow.channel_hash("land:frost")
+    for x in -16i32..0i32 {
+        marrow.WorldWrite.set_block(0, x, 63, 0, GRASS)
+        marrow.WorldWrite.set_block(0, x, 69, 0, LEAF)
+        marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, x, 0, 70)
+        marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, 0, 64)
+        marrow.sim_set_biome_climate(s, 0, x, 64, 0, snowy)
+        marrow.sim_set_block_can_survive(s, 0, x, 64, 0, LAYER,
+            marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_CAN_SURVIVE)
+    }
+    marrow.sim_set_game_rule_int(s, 0, marrow.channel_hash("minecraft:max_snow_accumulation_height"), .Some(1))
+}
+
+priv fn ground(x: i32) -> u32 needs { marrow.WorldRead } {
+    marrow.WorldRead.get_block(0, x, 64, 0)
+}
+
+priv fn event(x: i32) -> marrow.PrecipitationPlaceEvent {
+    marrow.PrecipitationPlaceEvent { dim: 0, x: x, y: 70, z: 0, kind: marrow.PRECIP_PLACE_SNOW, layers: 1 }
+}
+
+test "new terrain uses the canopy tag and preserves existing blocks and layer depth" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        on_world_load()
+        defer on_shutdown()
+        marrow.WorldWrite.set_block(0, -2, 69, 0, ROOF)
+        marrow.WorldWrite.set_block(0, -3, 64, 0, 1234)
+        marrow.WorldWrite.set_block(0, -4, 64, 0, LAYER)
+        marrow.WorldWrite.set_block(0, -5, 63, 0, ICE)
+        marrow.WorldWrite.set_block(0, -6, 63, 0, MUD)
+        marrow.WorldWrite.set_block(0, -7, 63, 0, SLAB)
+        marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, -8, 0, 64)
+        marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, -9, 0, 70)
+        let warm = marrow.biome_climate_empty()
+        warm.precipitation = marrow.PRECIP_RAIN
+        warm.biome_hash = marrow.channel_hash("land:summer")
+        marrow.sim_set_biome_climate(s, 0, -10, 64, 0, warm)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.dims[0u64].lights.insert(marrow.pack_block_pos(-11, 64, 0), 10u8)
+            st.dims[0u64].lights.insert(marrow.pack_block_pos(-12, 64, 0), 9u8)
+        })
+        on_chunk_gen()
+        assert ground(-1) == LAYER
+        assert marrow.WorldRead.get_block(0, -1, 63, 0) == WHITE
+        assert ground(-3) == 1234
+        assert ground(-4) == LAYER
+        assert ground(-6) == LAYER
+        assert ground(-12) == LAYER
+        assert ground(-16) == LAYER
+        for x in [-2i32, -5i32, -7i32, -8i32, -9i32, -10i32, -11i32] {
+            assert ground(x) == 0
+        }
+        assert marrow.WorldRead.get_block(0, -2, 69, 0) == ROOF
+        on_chunk_gen()
+        assert ground(-1) == LAYER
+        assert ground(-3) == 1234
+    }
+}
+
+test "generation and precipitation are independent across config reloads" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        marrow.Save.cfg_set("enable_biome_feature", "false")
+        on_chunk_gen()
+        assert ground(-1) == 0
+        on_world_load()
+        defer on_shutdown()
+        assert marrow.Save.cfg_get("enable_biome_feature", "") == "false"
+        assert marrow.Save.cfg_get("enable_when_snowing", "") == "true"
+        assert marrow.Save.cfg_get("filtered_biomes", "") == "[]"
+        assert marrow.sim_random_tick_is_watched(s, marrow.channel_hash("minecraft:snow"))
+        on_precipitation_place(event(-1))
+        assert ground(-1) == LAYER
+        marrow.Save.cfg_set("enable_when_snowing", "false")
+        marrow.Save.cfg_set("enable_biome_feature", "true")
+        on_config_reload()
+        assert !marrow.sim_random_tick_is_watched(s, marrow.channel_hash("minecraft:snow"))
+        on_precipitation_place(event(-2))
+        assert ground(-2) == 0
+        on_chunk_gen()
+        assert ground(-2) == LAYER
+    }
+}
+
+test "excluded biome and invalid filters block both hooks even before world load" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        defer on_shutdown()
+        for filter in ["[land:frost, other:taiga]", "wrong-format"] {
+            marrow.Save.cfg_set("filtered_biomes", filter)
+            on_config_reload()
+            on_chunk_gen()
+            on_precipitation_place(event(-1))
+            assert ground(-1) == 0
+            assert marrow.WorldRead.get_block(0, -1, 63, 0) == GRASS
+        }
+        marrow.Save.cfg_set("filtered_biomes", "[]")
+        on_config_reload()
+        on_precipitation_place(event(-1))
+        assert ground(-1) == LAYER
+    }
+}
+
+test "weather rejects ice, wrong event heights, unsupported ground and unavailable chunks" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        on_world_load()
+        defer on_shutdown()
+        let e = event(-1)
+        let ice = marrow.PrecipitationPlaceEvent { layers: 0, kind: marrow.PRECIP_PLACE_ICE, ..e }
+        marrow.sim_raise_precipitation_place(s, ice)
+        on_precipitation_place(ice)
+        assert !marrow.sim_event_cancelled(s)
+        assert ground(-1) == 0
+        on_precipitation_place(marrow.PrecipitationPlaceEvent { y: 67, ..e })
+        assert ground(-1) == 0
+        marrow.sim_set_block_can_survive(s, 0, -2, 64, 0, LAYER, marrow.BLOCK_CHECK_LOADED)
+        on_precipitation_place(event(-2))
+        assert ground(-2) == 0
+        marrow.sim_set_chunk_loaded(s, 0, -1, 0, false)
+        on_precipitation_place(e)
+        on_chunk_gen()
+        assert !marrow.WorldRead.is_loaded(0, -1, 0)
+        marrow.sim_set_chunk_loaded(s, 0, -1, 0, true)
+        assert ground(-1) == 0
+        marrow.sim_raise_precipitation_place(s, e)
+        on_precipitation_place(e)
+        assert ground(-1) == LAYER
+        assert !marrow.sim_event_cancelled(s)
+    }
+}
+
+test "existing caps require rain, tick progress and a positive accumulation rule" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        on_world_load()
+        defer on_shutdown()
+        let top = marrow.BlockRandomTickEvent {
+            dim: 0, x: -1, y: 70, z: 0, block_hash: marrow.channel_hash("minecraft:snow"), state_id: LAYER
+        }
+        marrow.WorldWrite.set_block(0, -1, 70, 0, LAYER)
+        marrow.sim_raise_block_random_tick(s, top)
+        let w = marrow.world_info_empty()
+        while !sample_cap(-1, 0, w.game_time) { w.game_time += 1 }
+        marrow.sim_set_world_info(s, 0, w)
+        on_block_random_tick(top)
+        assert ground(-1) == 0
+        w.rain = 1.0f32
+        marrow.sim_set_world_info(s, 0, w)
+        let rule = marrow.channel_hash("minecraft:max_snow_accumulation_height")
+        for limit in [0i32, 2i32] {
+            marrow.sim_set_game_rule_int(s, 0, rule, .Some(limit))
+            on_block_random_tick(top)
+            assert ground(-1) == 0
+        }
+        marrow.sim_set_game_rule_int(s, 0, rule, .Some(1))
+        let tick = marrow.server_tick_state_default()
+        tick.frozen = true
+        tick.runs_normally = false
+        marrow.sim_set_server_tick_state(s, .Some(tick))
+        on_block_random_tick(top)
+        on_precipitation_place(event(-2))
+        assert ground(-1) == 0 && ground(-2) == 0
+        tick.runs_normally = true
+        tick.stepping = true
+        marrow.sim_set_server_tick_state(s, .Some(tick))
+        on_block_random_tick(top)
+        assert ground(-1) == LAYER
+        assert ground(-2) == 0
+        assert !marrow.sim_event_cancelled(s)
+        on_block_random_tick(top)
+        assert ground(-1) == LAYER
+        assert marrow.WorldRead.get_block(0, -1, 65, 0) == 0
+    }
+}
+
+// Each tape builds a row of mixed valid and invalid columns, then exercises
+// one real hook. The expected result follows the fixture category, without
+// consulting the production column predicates.
+test "mixed canopies change only eligible empty cells" (seed: u64, mut t: std.Tape) {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        let mode = t.pick(3)
+        let enabled = t.pick(5) != 0
+        if !enabled {
+            let key = if mode == 0 { "enable_biome_feature" } else { "enable_when_snowing" }
+            marrow.Save.cfg_set(key, "false")
+        }
+        marrow.Save.cfg_set("filtered_biomes", "[land:reserve]")
+        on_world_load()
+        defer on_shutdown()
+        let expected = [0u32; 16]
+        for i in 0u64..16u64 {
+            let x = i.to_i32() - 16
+            let kind = t.pick(12)
+            if kind <= 2 {
+                if enabled { expected[i] = LAYER }
+            } else if kind == 3 || kind == 4 {
+                expected[i] = if kind == 3 { LAYER } else { ROOF }
+                marrow.WorldWrite.set_block(0, x, 64, 0, expected[i])
+            } else if kind == 5 || kind == 6 {
+                let support = if kind == 5 { ICE } else { SLAB }
+                marrow.WorldWrite.set_block(0, x, 63, 0, support)
+                marrow.sim_set_block_can_survive(s, 0, x, 64, 0, LAYER, marrow.BLOCK_CHECK_LOADED)
+            } else if kind == 7 || kind == 8 {
+                let climate = marrow.biome_climate_empty()
+                climate.precipitation = if kind == 7 { marrow.PRECIP_RAIN } else { marrow.PRECIP_SNOW }
+                climate.biome_hash = marrow.channel_hash(if kind == 7 { "land:warm" } else { "land:reserve" })
+                marrow.sim_set_biome_climate(s, 0, x, 64, 0, climate)
+            } else if kind == 9 {
+                marrow.WorldWrite.set_block(0, x, 69, 0, ROOF)
+            } else if kind == 10 {
+                marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, 0, 70)
+            } else {
+                std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                    st.dims[0u64].lights.insert(marrow.pack_block_pos(x, 64, 0), 12u8)
+                })
+            }
+            if mode == 1 {
+                on_precipitation_place(event(x))
+            } else if mode == 2 {
+                let w = marrow.world_info_empty()
+                w.rain = 1.0f32
+                w.game_time = (seed % 1000000).to_i64()
+                while !sample_cap(x, 0, w.game_time) { w.game_time += 1 }
+                marrow.sim_set_world_info(s, 0, w)
+                marrow.WorldWrite.set_block(0, x, 70, 0, LAYER)
+                on_block_random_tick(marrow.BlockRandomTickEvent {
+                    dim: 0, x: x, y: 70, z: 0, block_hash: marrow.channel_hash("minecraft:snow"), state_id: LAYER
+                })
+            }
+        }
+        if mode == 0 { on_chunk_gen() }
+        for i in 0u64..16u64 {
+            let x = i.to_i32() - 16
+            assert ground(x) == expected[i]
+            assert marrow.WorldRead.get_block(0, x, 65, 0) == 0
+        }
+    }
+}

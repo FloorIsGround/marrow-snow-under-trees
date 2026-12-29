@@ -1,0 +1,50 @@
+namespace snow_under_trees
+
+priv fn snow_below(dim: i32, x: i32, y: i32, z: i32) needs {
+    marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data
+} {
+    let .Some(lease) = claim_rules() else { return }
+    defer marrow.state_release(move lease)
+    if !lease.value.snowfall || !marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) { return }
+    let .Some(tick) = marrow.WorldRead.server_tick_state() else { return }
+    if !tick.runs_normally { return }
+    let .Some(sky) = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z) else { return }
+    if sky != y { return }
+    let .Some(ground) = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z) else { return }
+    if !canopy_gap(ground, sky) { return }
+    let .Some(snow) = marrow.WorldRead.block_state_id("minecraft:snow") else { return }
+    let c = Column { dim: dim, x: x, z: z, ground: ground, sky: sky }
+    if snow == 0 || candidate_support(c, lease.value) is .None { return }
+    let required = marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_CAN_SURVIVE
+    if (marrow.WorldRead.block_can_survive(dim, x, ground, z, snow) & required) == required {
+        marrow.WorldWrite.set_block(dim, x, ground, z, snow)
+    }
+}
+
+// Vanilla has already selected this column for snowfall. Leave its own
+// placement and all other subscribers alone, including ice formation.
+pub fn on_precipitation_place(ev: marrow.PrecipitationPlaceEvent) needs {
+    marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data
+} {
+    if ev.kind == marrow.PRECIP_PLACE_SNOW {
+        snow_below(ev.dim, ev.x, ev.y, ev.z)
+    }
+}
+
+// Vanilla stops attempting to add layers at the cap. Random ticks on the
+// existing cover let cleared ground fill again during a storm. No chunk list,
+// forced loads, retry queue or elapsed-time catch-up.
+pub fn on_block_random_tick(ev: marrow.BlockRandomTickEvent) needs {
+    marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Data
+} {
+    if ev.block_hash != marrow.channel_hash("minecraft:snow") { return }
+    let .Some(world) = marrow.WorldRead.world_info(ev.dim) else { return }
+    if world.rain <= 0.2f32 || !sample_cap(ev.x, ev.z, world.game_time) { return }
+    let rule = marrow.channel_hash("minecraft:max_snow_accumulation_height")
+    let .Some(maximum) = marrow.WorldRead.game_rule_int(ev.dim, rule) else { return }
+    let prop = [0u8; 1]
+    if marrow.WorldRead.block_state_prop(ev.state_id, "layers", mut prop) != 1 { return }
+    let digit = prop[0u64]
+    if digit < '1' || digit > '8' || !at_cap(digit - '0', maximum) { return }
+    snow_below(ev.dim, ev.x, ev.y, ev.z)
+}

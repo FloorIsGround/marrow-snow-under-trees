@@ -1,0 +1,9 @@
+.blood/
+build/
+target/
+dist/
+*.clot
+*.bmod
+*.marrow
+marrow.lock
+generated_dispatch.blood

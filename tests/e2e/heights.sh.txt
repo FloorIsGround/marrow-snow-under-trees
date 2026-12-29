@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Instrument an isolated source copy. No timings or logging enter the normal mod.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+hosts=${1:?Supply one or more disposable fleet hosts}
+out=${2:-"${TMPDIR:-/tmp}/snow-under-trees-fleet"}
+mkdir -p "$out"
+run=$(mktemp -d "$out/heightmaps.XXXXXXXX")
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+mod="$tmp/heightmaps"
+mkdir "$mod"
+cp -R src marrow.blood package.blood "$mod/"
+file="$mod/src/generation.blood"
+sed -i '/if !surface_heights(ev.dim/a\    if ev.cx >= 207 && ev.cx <= 209 && ev.cz >= -305 && ev.cz <= -303 { bench(ev.dim, ev.cx, ev.cz, coords) }' "$file"
+cat >> "$file" <<'BLOOD'
+
+priv fn bench(dim: i32, cx: i32, cz: i32, coords: [i32]) needs { marrow.Core, marrow.WorldRead } {
+    let top: [Option<i32>; 256] = [.None; 256]
+    let low: [Option<i32>; 256] = [.None; 256]
+    let ref_top: [Option<i32>; 256] = [.None; 256]
+    let ref_low: [Option<i32>; 256] = [.None; 256]
+    let batch_ns = 0u64
+    let scalar_ns = 0u64
+    let errors = 0u64
+    // Warm both paths once, then alternate the order in eight paired rounds.
+    for round in 0u64..9u64 {
+        for phase in 0u64..2u64 {
+            if (round + phase) % 2 == 0 {
+                let start = marrow.Core.monotonic_ns()
+                let ok = surface_heights(dim, coords, mut top, mut low)
+                let duration = marrow.Core.monotonic_ns() - start
+                if !ok { errors += 1 }
+                if round > 0 { batch_ns += duration }
+            } else {
+                let start = marrow.Core.monotonic_ns()
+                for i in 0u64..256u64 {
+                    let x = coords[2 * i]
+                    let z = coords[2 * i + 1]
+                    ref_top[i] = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z)
+                    ref_low[i] = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z)
+                }
+                let duration = marrow.Core.monotonic_ns() - start
+                if round > 0 { scalar_ns += duration }
+            }
+        }
+        for i in 0u64..256u64 {
+            if top[i] is .None || low[i] is .None || top[i] != ref_top[i] || low[i] != ref_low[i] {
+                errors += 1
+            }
+        }
+    }
+    marrow.Core.log(.Info, "SUT_HEIGHTS $cx $cz $batch_ns $scalar_ns $errors")
+}
+BLOOD
+samples=()
+for ((i = 0; i < 15; i++)); do samples+=(--server-cmd 'time query gametime'); done
+marrow-fleet run --marrow-runtime 0.3.25 --hosts "$hosts" --schedule queue --kind server --level-type default --level-seed 42 \
+    --mod "$mod" --out-dir "$run" --cmd-delay 1 --post-cmd-wait 3 --timeout 300 \
+    --server-cmd 'gamerule minecraft:random_tick_speed 0' --server-cmd 'forceload add 3312 -4880 3359 -4833' \
+    "${samples[@]}" \
+    --server-cmd 'execute if block 3312 66 -4880 minecraft:snow run say SUT_GENERATED' \
+    --expect-log '[Server] SUT_GENERATED' --expect-log 'SUT_HEIGHTS' \
+    --forbid-log 'ERROR]' --forbid-log 'TRAP_' --forbid-log 'Marrow/snow-under-trees WARN'
+python3 - "$run" <<'PY'
+from pathlib import Path
+import re
+import statistics
+import sys
+
+expected = {(x, z) for x in range(207, 210) for z in range(-305, -302)}
+logs = list(Path(sys.argv[1]).rglob("latest.log"))
+if not logs:
+    raise SystemExit("Missing fleet logs")
+for log in logs:
+    rows = [tuple(map(int, m)) for m in re.findall(
+        r"SUT_HEIGHTS (\d+) (-\d+) (\d+) (\d+) (\d+)", log.read_text(errors="replace"))]
+    if len(rows) != 9 or {(x, z) for x, z, *_ in rows} != expected:
+        raise SystemExit(f"Missing or duplicate measurements in {log}")
+    if any(err or not batch or not scalar for _, _, batch, scalar, err in rows):
+        raise SystemExit(f"Height discrepancy or invalid timing in {log}")
+    print(log.parent.parent.name, "median microseconds per pair of 256-entry heightmaps")
+    for i, label in [(2, "batch"), (3, "scalar")]:
+        print(label, round(statistics.median(r[i] for r in rows) / 8000, 3))
+PY

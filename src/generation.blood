@@ -1,0 +1,59 @@
+namespace snow_under_trees
+
+// The two arrays hold the first open Y with and without foliage.
+priv fn surface_heights(dim: i32, coords: [i32], mut top: [Option<i32>], mut low: [Option<i32>]) -> bool
+    needs { marrow.WorldRead } {
+    marrow.WorldRead.heightmap_y_batch(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, coords, mut top) == 256
+        && marrow.WorldRead.heightmap_y_batch(dim, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, coords, mut low) == 256
+}
+
+// ChunkGen runs once on promotion of newly generated terrain. At this point
+// neighboring features are finished and both motion heightmaps are available.
+pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let .Some(lease) = claim_rules() else { return }
+    defer marrow.state_release(move lease)
+    if !lease.value.generate { return }
+    let ev = marrow.Core.event_context()
+    if !marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz) { return }
+    let .Some(snow) = marrow.WorldRead.block_state_id("minecraft:snow") else { return }
+    if snow == 0 { return }
+
+    let coords = [0i32; 512]
+    for i in 0u64..256u64 {
+        coords[i * 2] = ev.cx * 16 + (i % 16).to_i32()
+        coords[i * 2 + 1] = ev.cz * 16 + (i / 16).to_i32()
+    }
+    let top: [Option<i32>; 256] = [.None; 256]
+    let low: [Option<i32>; 256] = [.None; 256]
+    if !surface_heights(ev.dim, coords, mut top, mut low) { return }
+
+    let places = [0i32; 1536]
+    let states = [0u32; 512]
+    let n = 0u64
+    for i in 0u64..256u64 {
+        let .Some(ground) = low[i] else { continue }
+        let .Some(sky) = top[i] else { continue }
+        let c = Column { dim: ev.dim, x: coords[i * 2], z: coords[i * 2 + 1], ground: ground, sky: sky }
+        let .Some(support) = candidate_support(c, lease.value) else { continue }
+        let key = block_key(support)
+        if !gen_support(support, key) { continue }
+        places[n * 3] = c.x
+        places[n * 3 + 1] = ground
+        places[n * 3 + 2] = c.z
+        states[n] = snow
+        n += 1
+        if snowy_variant(support, key) is .Some(changed) {
+            places[n * 3] = c.x
+            places[n * 3 + 1] = ground - 1
+            places[n * 3 + 2] = c.z
+            states[n] = changed
+            n += 1
+        }
+    }
+    if n > 0 {
+        let written = marrow.WorldWrite.set_blocks(ev.dim, places[0u64..n * 3], states[0u64..n])
+        if written.to_u64() != n {
+            marrow.Core.log(.Warn, "Generation accepted $written of $n block updates. Skipping the remainder.")
+        }
+    }
+}

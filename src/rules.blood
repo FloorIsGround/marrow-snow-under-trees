@@ -1,0 +1,71 @@
+namespace snow_under_trees
+
+// Pure policy. No world handle, clock, or saved chunk data.
+priv struct Rules {
+    pub generate: bool
+    pub snowfall: bool
+    pub excluded: Set<u64>
+}
+
+priv fn valid_id(id: str) -> bool {
+    let path = false
+    let i = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        if b == ':' {
+            if path || i == 0 || i + 1 == id.len() { return false }
+            path = true
+        } else if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
+            || b == '_' || b == '-' || b == '.' || path && b == '/') {
+            return false
+        }
+        i += 1
+    }
+    path
+}
+
+// Accept comma-separated IDs as well as the Forge-style bracketed list.
+// A malformed exclusion must never silently opt a biome back in.
+priv fn exclusions(raw: str) -> Option<Set<u64>> {
+    let text = raw.trim()
+    let ids = Set.new<u64>()
+    if text.starts_with("[") && text.ends_with("]") {
+        text = text[1u64..text.len() - 1u64].trim()
+    }
+    if text.is_empty() { return .Some(move ids) }
+    let fields = text.split(",")
+    for i in 0u64..fields.len() {
+        let id = fields[i].trim()
+        if id.len() >= 2 && id.starts_with("\"") && id.ends_with("\"") {
+            id = id[1u64..id.len() - 1u64].trim()
+        }
+        if !valid_id(id) { return .None }
+        let _ = ids.insert(std.hash.xxh64(id, 0u64))
+    }
+    .Some(move ids)
+}
+
+priv fn eligible_biome(rules: Rules, biome: u64, snowy: bool) -> bool {
+    snowy && biome != 0 && !rules.excluded.contains(biome)
+}
+
+priv fn canopy_gap(ground: i32, sky: i32) -> bool {
+    // Both heights are first-free Y. There must be room between support and leaf.
+    sky.to_i64() - ground.to_i64() >= 2
+}
+
+priv fn support_ok(sturdy: bool, denied: bool, allowed: bool) -> bool {
+    !denied && (sturdy || allowed)
+}
+
+// At default speed, a block receives 3/4096 random draws per tick. A weather
+// column gets about 1/4096. Thin existing-cap events without advancing the
+// world's RNG, creating a backlog or repeating the same spatial pattern.
+priv fn sample_cap(x: i32, z: i32, game_time: i64) -> bool {
+    let column = (x.to_u32().to_u64() << 32u32) | z.to_u32().to_u64()
+    std.rand.splitmix_mix(column ^ std.rand.splitmix_mix(game_time.to_u64())) % 3u64 == 0
+}
+
+priv fn at_cap(layers: u8, limit: i32) -> bool {
+    limit > 0 && layers >= 1 && layers <= 8 && (layers.to_i32() >= limit || layers == 8)
+}

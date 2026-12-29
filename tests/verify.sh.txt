@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Verify an unpacked checkout against the active Marrow 0.3.25 SDK.
+# All package staging, compiler output and generated dispatch stay temporary.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+sdk=${MARROW_SDK:-$(marrow sdk path)}
+export MARROW_SDK=$sdk
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+marrow --version
+blood --version
+marrow check . --sandbox --strict-wiring --blood --db "$tmp/check"
+marrow test . --sdk "$sdk" --db "$tmp/test" --show-output
+marrow e2e --scenario tests/e2e/grove.json.txt --validate --strict-input
+marrow pack . --sdk "$sdk" --db "$tmp/build" -o "$tmp/archive"
+marrow inspect "$tmp"/archive/*.marrow --members
+marrow fuse . --compile --release --sandbox --check-sides --sdk "$sdk" --db "$tmp/build" \
+    --lock "$tmp/marrow.lock" --dispatch "$tmp/generated_dispatch.blood" -o "$tmp/snow-under-trees.clot"
+marrow inspect "$tmp/snow-under-trees.clot"
+lib=()
+if [[ -n ${MARROW_LIB:-} ]]; then lib=(--dll "$MARROW_LIB"); fi
+marrow fuzz --clot "$tmp/snow-under-trees.clot" "${lib[@]}" --seed 42 --runs 100 --steps 60 --fault-rate 0.1
+
+# Blood's stand-alone tools need an explicit workspace. Use the same packages
+# as Marrow's mod test harness and keep the root manifest out of the sources.
+mkdir "$tmp/verify"
+cd "$tmp/verify"
+{
+    echo 'Workspace { members: ['
+    for dep in core/prim core/abi_vtable engine/theme core/wire game/resource game/content game/combat game/ai core/pack core/bcfg core/math sdk; do
+        folder=${dep##*/}
+        cp -R "$sdk/packages/$dep" "$folder"
+        echo "    \"$folder\","
+    done
+    echo '    "snow_under_trees"'
+    echo '] }'
+} > workspace.blood
+mkdir snow_under_trees
+cp -R "$root/src" "$root/marrow.blood" snow_under_trees/
+sed 's#"marrow.blood"#"snow_under_trees/marrow.blood"#' "$root/package.blood" > snow_under_trees/package.blood
+blood check snow_under_trees --db "$tmp/blood"
+blood lint snow_under_trees --db "$tmp/blood"
+blood test snow_under_trees --db "$tmp/blood" --show-output
+# Coverage-guided fuzzing runs in Blood's VM. SimHost needs the native engine.
+blood test snow_under_trees --db "$tmp/blood" -k 'heights distinguish' --fuzz 4096
+blood test snow_under_trees --db "$tmp/blood" -k 'mixed canopies' --engine native --seeds 42:1024 --show-output

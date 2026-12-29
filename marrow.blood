@@ -1,0 +1,15 @@
+Mod {
+    id: "snow-under-trees"
+    name: "Snow Under Trees (Unofficial Marrow Port)"
+    version: "0.1.0"
+    description: "A layer of vanilla snow beneath leaves in cold biomes, on new terrain and during snowfall."
+    license: "MIT"
+    authors: ["Snow Under Trees for Marrow contributors"]
+    repo: "https://github.com/FloorIsGround/marrow-snow-under-trees"
+    side: .Server
+    sdk: "^0.3.25"
+    mc: ["26.4.1"]
+    caps: [.Gen, .WorldRead, .WorldWrite, .Save]
+    hooks: [.WorldLoad, .ConfigReload, .ChunkGen, .PrecipitationPlace, .BlockRandomTick, .Shutdown]
+    deps: []
+}

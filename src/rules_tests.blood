@@ -1,0 +1,66 @@
+namespace snow_under_trees
+
+test "biome filters use complete IDs, distinct namespaces and explicit empty lists" {
+    let .Some(empty) = exclusions(" [ ] ") else { assert false; return }
+    assert empty.len() == 0
+    let .Some(also_empty) = exclusions("") else { assert false; return }
+    assert also_empty.len() == 0
+    let .Some(ids) = exclusions(" [ \"minecraft:snowy_taiga\" , \"land:alpine/high-peaks\" ] ") else {
+        assert false
+        return
+    }
+    let rules = Rules { generate: true, snowfall: true, excluded: move ids }
+    assert !eligible_biome(rules, std.hash.xxh64("land:alpine/high-peaks", 0), true)
+    assert !eligible_biome(rules, std.hash.xxh64("minecraft:snowy_taiga", 0), true)
+    assert eligible_biome(rules, std.hash.xxh64("other:snowy_taiga", 0), true)
+    assert !eligible_biome(rules, std.hash.xxh64("other:snowy_taiga", 0), false)
+    assert !eligible_biome(rules, 0, true)
+    let .Some(more) = exclusions("a:b, c:d, a:b") else { assert false; return }
+    assert more.len() == 2
+}
+
+test "malformed exclusions fail closed" {
+    for invalid in ["[", "]", ":", "bad id:p", "x:D", "a::b", "a:b,,c:d", "snow", "a:", "x:y\nq:r", "a:☃"] {
+        assert exclusions(invalid) is .None
+    }
+}
+
+test "all support tag combinations respect denial" {
+    for sturdy in [false, true] {
+        for allowed in [false, true] {
+            assert !support_ok(sturdy, true, allowed)
+            assert support_ok(sturdy, false, allowed) == (sturdy || allowed)
+        }
+    }
+}
+
+test "only snow at the accumulation cap supplies fallback draws" {
+    for limit in 0i32..10i32 {
+        for layers in 0u8..10u8 {
+            let expected = limit > 0 && layers > 0 && layers <= 8
+                && layers.to_i32() >= std.num.min<i32>(8, limit)
+            assert at_cap(layers, limit) == expected
+        }
+    }
+}
+
+test "heights distinguish empty columns, tight leaves and genuine gaps" (seed: u64, mut t: std.Tape) {
+    let y = t.pick(4096).to_i32() - 2048
+    let gap = t.pick(128).to_i32() - 64
+    assert canopy_gap(y, y + gap) == (gap > 1)
+    assert canopy_gap(std.i32.MIN, std.i32.MAX)
+    assert !canopy_gap(std.i32.MAX, std.i32.MIN)
+    let a = std.rand.splitmix_mix(seed).to_i32()
+    let b = std.rand.splitmix_mix(seed.wrapping_add(1u64)).to_i32()
+    assert canopy_gap(a, b) == (a < b && a + 1 < b)
+}
+
+test "capped canopies have about one opportunity per three random ticks" {
+    let draws = 0u64
+    for tick in 0i64..256i64 {
+        for x in -32i32..32i32 {
+            if sample_cap(x, -100, tick) { draws += 1 }
+        }
+    }
+    assert draws > 5100 && draws < 5800
+}

@@ -1,0 +1,69 @@
+namespace snow_under_trees
+
+@derive(Copy)
+priv struct Column {
+    pub dim: i32
+    pub x: i32
+    pub z: i32
+    pub ground: i32
+    pub sky: i32
+}
+
+// The SDK returns the full state spelling. Tags use only its registry ID.
+priv fn block_key(state: u32) -> u64 needs { marrow.WorldRead } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n = marrow.WorldRead.block_state_name(state, mut buf)
+    if n <= 0 || n > 512 { return 0u64 }
+    let end = 0u64
+    while end < n.to_u64() && buf[end] != '[' { end += 1 }
+    std.hash.xxh64(buf[0u64..end], 0u64)
+}
+
+priv fn tagged(key: u64, tag: str) -> bool needs { marrow.Data } {
+    key != 0 && marrow.Data.tag_has(std.hash.xxh64(tag, 0u64), resource.key_from_bits(key))
+}
+
+// During promotion a live canSurvive query may wait on this same unfinished
+// chunk. Reproduce the snow support rule from registry facts and block tags.
+priv fn gen_support(state: u32, key: u64) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([state], mut facts) != 1 { return false }
+    let flags = facts[0u64].flags
+    if (flags & marrow.BLOCK_KNOWN) == 0 { return false }
+    key != 0 && support_ok((flags & marrow.BLOCK_STURDY_UP) != 0,
+        tagged(key, "minecraft:cannot_support_snow_layer"),
+        tagged(key, "minecraft:support_override_snow_layer"))
+}
+
+priv fn candidate_support(c: Column, rules: Rules) -> Option<u32>
+    needs { marrow.WorldRead, marrow.Data } {
+    if !canopy_gap(c.ground, c.sky) || c.ground == std.i32.MIN { return .None }
+
+    // Two motion heightmaps skip trunks and roofs. Verify the actual canopy
+    // as well, because packs may provide custom heightmap tags.
+    let leaf = marrow.WorldRead.get_block(c.dim, c.x, c.sky - 1, c.z)
+    if !tagged(block_key(leaf), "minecraft:leaves") { return .None }
+    let pair = [0u32; 2]
+    if marrow.WorldRead.get_blocks(c.dim, c.x, c.ground - 1, c.z, 1, 2, 1, mut pair) != 2 {
+        return .None
+    }
+    // Require real, empty air. Keep plants, fluids, builds and existing snow.
+    if pair[0u64] == marrow.BLOCK_UNLOADED || pair[0u64] == 0 || pair[1u64] != 0 { return .None }
+    let .Some(climate) = marrow.WorldRead.biome_climate_at(c.dim, c.x, c.ground, c.z) else { return .None }
+    if !eligible_biome(rules, climate.biome_hash, climate.precipitation == marrow.PRECIP_SNOW) {
+        return .None
+    }
+    let (block_light, _) = marrow.WorldRead.light_at(c.dim, c.x, c.ground, c.z)
+    if block_light >= 10 { return .None }
+    .Some(pair[0u64])
+}
+
+// The generation write path skips the normal neighbor update. Only touch
+// the vanilla snowy flag and preserve the rest of the support's state.
+priv fn snowy_variant(state: u32, key: u64) -> Option<u32> needs { marrow.WorldRead } {
+    if key != marrow.channel_hash("minecraft:grass_block")
+        && key != marrow.channel_hash("minecraft:mycelium")
+        && key != marrow.channel_hash("minecraft:podzol") { return .None }
+    let .Some(changed) = marrow.WorldRead.block_state_with(state, "snowy", "true") else { return .None }
+    if state == changed { .None } else { .Some(changed) }
+}

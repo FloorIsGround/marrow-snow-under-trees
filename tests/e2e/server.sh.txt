@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Run with bash. Keep scripts as .txt so the unpacked mod passes Marrow's sandbox.
+# The harness uses only disposable fleet slots. All coordinates are synthetic.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mode=${1:-default}
+hosts=${2:?Supply one or more disposable fleet hosts}
+out=${3:-"${TMPDIR:-/tmp}/snow-under-trees-fleet"}
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+gen=true
+storm=true
+exclude='[]'
+case "$mode" in
+    default|restart|controls|lifecycle|distribution) ;;
+    baseline|disabled) gen=false; storm=false ;;
+    generation) storm=false ;;
+    snowfall) gen=false ;;
+    excluded) exclude='[minecraft:snowy_taiga]' ;;
+    *) echo "Use default, baseline, generation, snowfall, disabled, excluded, restart, controls, lifecycle or distribution" >&2; exit 2 ;;
+esac
+args=(run --marrow-runtime 0.3.25 --hosts "$hosts" --schedule queue --kind server --level-type default --level-seed 42
+    --cmd-delay 0.75 --post-cmd-wait 2 --stop-timeout 90 --timeout 300 --out-dir "$out/$mode")
+cmd() { args+=(--server-cmd "$1"); }
+check() { cmd "execute $1 run say SUT_$2"; args+=(--expect-log "[Server] SUT_$2"); }
+after() { args+=(--restart-cmd "$1"); }
+after_check() { after "execute $1 run say SUT_$2"; args+=(--restart-expect-log "[Server] SUT_$2"); }
+# Fleet spaces commands in wall time. Keep the game-time samples in the log
+# to diagnose stalled terrain promotion or slow sprints on a busy host.
+settle() {
+    local i
+    for ((i = 0; i < $1; i++)); do
+        "${2:-cmd}" 'time query gametime'
+    done
+}
+field() {
+    cmd 'fillbiome 3312 128 -4880 3343 151 -4849 minecraft:snowy_taiga'
+    if [[ $1 == mixed ]]; then
+        cmd 'fillbiome 3312 128 -4864 3343 151 -4849 minecraft:snowy_plains'
+    fi
+    cmd 'fill 3312 135 -4880 3343 135 -4849 minecraft:grass_block'
+    cmd 'fill 3312 140 -4880 3343 140 -4849 minecraft:spruce_leaves[persistent=true]'
+    cmd "fill 3312 141 -4880 $2 141 -4849 minecraft:snow"
+    cmd 'scoreboard objectives add sut dummy'
+    check 'if blocks 3312 136 -4880 3343 136 -4849 3312 160 -4880 all' DRY
+}
+for bad in 'Unknown or incomplete command' 'Incorrect argument' '<--[HERE]' 'TRAP_' 'CMD_EXEC_FAIL' 'Marrow/snow-under-trees WARN' 'ERROR]' 'Exception' 'position is not loaded' 'outside of the world'; do
+    args+=(--forbid-log "$bad")
+    if [[ $mode == restart ]]; then args+=(--restart-forbid-log "$bad"); fi
+done
+if [[ $mode != baseline ]]; then
+    args+=(--mod "${SUT_MOD:-$PWD}")
+    count=0
+    if [[ $mode == excluded ]]; then count=1; fi
+    args+=(--expect-log "[Marrow/snow-under-trees INFO] Generation=$gen snowfall=$storm excluded=$count")
+    if [[ $mode == generation || $mode == snowfall || $mode == disabled || $mode == excluded ]]; then
+        printf 'enable_biome_feature = %s\nenable_when_snowing = %s\nfiltered_biomes = %s\n' \
+            "$gen" "$storm" "$exclude" > "$tmp/snow-under-trees.bcfg"
+        args+=(--mod-config "$tmp/snow-under-trees.bcfg")
+    fi
+fi
+
+cmd 'weather clear'
+cmd 'gamerule minecraft:advance_weather false'
+cmd 'gamerule minecraft:random_tick_speed 0'
+cmd 'forceload add 3312 -4880 3359 -4833'
+settle 20
+check 'if loaded 3312 66 -4880 if loaded 3359 80 -4833 if loaded 3335 60 -4880' TERRAIN_READY
+# Feature placement near chunk edges can vary even on the same seed. Identify
+# the natural spruce canopies before looking at the target cells. Require at
+# least six, and check every observed canopy, including both edge columns.
+target='minecraft:air'
+snowy=false
+if [[ $gen == true && $mode != excluded ]]; then target='minecraft:snow[layers=1]'; snowy=true; fi
+cmd 'scoreboard objectives add forest dummy'
+cmd 'scoreboard players set trees forest 0'
+cmd 'scoreboard players set correct forest 0'
+for point in '3312 66 -4880 69' '3321 66 -4878 68' '3323 67 -4864 69' '3328 74 -4855 79' \
+             '3335 60 -4880 69' '3353 95 -4859 99' '3356 80 -4875 85' '3356 100 -4846 102'; do
+    read -r x y z leaf <<< "$point"
+    tree="if biome $x $y $z minecraft:snowy_taiga if block $x $leaf $z minecraft:spruce_leaves"
+    cmd "execute $tree run scoreboard players add trees forest 1"
+    cmd "execute $tree if block $x $y $z $target if block $x $((y-1)) $z minecraft:grass_block[snowy=$snowy] run scoreboard players add correct forest 1"
+done
+check 'if score trees forest matches 6..8 if score trees forest = correct forest' NATURAL
+
+if [[ $mode == restart ]]; then
+    check 'if block 3353 95 -4859 minecraft:snow[layers=1] if block 3353 99 -4859 minecraft:spruce_leaves if block 3323 67 -4864 minecraft:snow[layers=1] if block 3356 80 -4875 minecraft:snow[layers=1]' BEFORE_SAVE
+    cmd 'setblock 3353 95 -4859 minecraft:air'
+    cmd 'setblock 3323 67 -4864 minecraft:polished_andesite'
+    cmd 'save-all flush'
+    check 'if block 3353 95 -4859 minecraft:air if block 3323 67 -4864 minecraft:polished_andesite' SAVED
+    after 'forceload query 3312 -4880'
+    settle 7 after
+    after_check 'if block 3353 95 -4859 minecraft:air if block 3323 67 -4864 minecraft:polished_andesite if block 3356 80 -4875 minecraft:snow[layers=1]' REOPENED
+    after 'weather rain'
+    settle 2 after
+    after 'gamerule minecraft:random_tick_speed 48'
+    after 'tick sprint 4200t'
+    settle 20 after
+    after_check 'if block 3353 95 -4859 minecraft:snow[layers=1] if block 3323 67 -4864 minecraft:polished_andesite' REFILLED
+elif [[ $mode == distribution ]]; then
+    # Vanilla supplies the random columns on the east side. Ground snow
+    # should match all 512 canopy positions, including those still empty.
+    field cold 3327
+    cmd 'weather rain'
+    settle 3
+    cmd 'gamerule minecraft:random_tick_speed 3'
+    cmd 'tick sprint 1800t'
+    settle 8
+    cmd 'gamerule minecraft:random_tick_speed 0'
+    check 'if blocks 3328 136 -4880 3343 136 -4849 3328 141 -4880 all' SAME_COLUMNS
+    cmd 'execute store result score covered sut run fill 3312 136 -4880 3327 136 -4849 minecraft:air replace minecraft:snow[layers=1]'
+    cmd 'execute store result score fresh sut run fill 3328 136 -4880 3343 136 -4849 minecraft:air replace minecraft:snow[layers=1]'
+    check 'if score covered sut matches 40..400 if score fresh sut matches 40..400' PARTIAL_COVER
+    cmd 'scoreboard players operation covered sut -= fresh sut'
+    check 'if score covered sut matches -80..80' SIMILAR_COUNTS
+elif [[ $mode == controls || $mode == lifecycle ]]; then
+    field cold 3343
+    if [[ $mode == controls ]]; then
+        # Two roofs, one above and one beneath the leaves. Neither permits
+        # snowfall on the floor. A fourth quadrant is deliberately warm.
+        cmd 'fillbiome 3312 128 -4864 3327 151 -4849 minecraft:plains'
+        cmd 'fill 3328 142 -4864 3343 142 -4857 minecraft:oak_planks'
+        cmd 'fill 3328 138 -4856 3343 138 -4849 minecraft:oak_planks'
+        cmd 'fill 3312 135 -4880 3319 135 -4873 minecraft:oak_slab[type=bottom]'
+        cmd 'fill 3320 135 -4880 3327 135 -4873 minecraft:ice'
+        cmd 'fill 3312 135 -4872 3319 135 -4865 minecraft:barrier'
+        cmd 'fill 3320 136 -4872 3327 136 -4865 minecraft:snow[layers=3]'
+        cmd 'fill 3328 136 -4880 3335 136 -4873 minecraft:red_carpet'
+        cmd 'setblock 3340 135 -4876 minecraft:glowstone'
+        cmd 'setblock 3340 136 -4868 minecraft:chest'
+        cmd 'weather rain'
+        settle 3
+        cmd 'gamerule minecraft:random_tick_speed 48'
+        cmd 'tick sprint 1800t'
+        settle 8
+        cmd 'gamerule minecraft:random_tick_speed 0'
+        check 'if blocks 3314 136 -4862 3325 136 -4851 3314 160 -4862 all if biome 3317 136 -4855 minecraft:plains' WARM
+        check 'if blocks 3328 136 -4864 3343 136 -4849 3328 160 -4864 all if block 3335 142 -4860 minecraft:oak_planks if block 3335 138 -4850 minecraft:oak_planks' ROOFS
+        check 'if blocks 3312 136 -4880 3319 136 -4865 3312 160 -4880 all if block 3315 135 -4875 minecraft:oak_slab[type=bottom] if block 3315 135 -4869 minecraft:barrier' UNSUPPORTED
+        check 'if blocks 3320 136 -4880 3327 136 -4873 3320 160 -4880 all if block 3324 135 -4876 minecraft:ice' ICE
+        check 'if block 3325 136 -4869 minecraft:snow[layers=3] if block 3325 137 -4869 minecraft:air' EXISTING
+        check 'if block 3332 136 -4875 minecraft:red_carpet if block 3340 136 -4868 minecraft:chest' BUILDS
+        check 'if block 3340 135 -4876 minecraft:glowstone if block 3340 136 -4876 minecraft:air if block 3341 136 -4876 minecraft:air' LIGHT
+        cmd 'execute store result score cold sut run fill 3328 136 -4872 3335 136 -4865 minecraft:air replace minecraft:snow[layers=1]'
+        check 'if score cold sut matches 20..64' COLD
+    else
+        # Verify that a frozen server can step exactly once, with no
+        # wall-clock production or accumulation while the rule is zero.
+        cmd 'gamerule minecraft:max_snow_accumulation_height 0'
+        cmd 'weather rain'
+        settle 3
+        cmd 'gamerule minecraft:random_tick_speed 48'
+        cmd 'tick sprint 500t'
+        settle 8
+        check 'if blocks 3312 136 -4880 3343 136 -4849 3312 160 -4880 all' CAP_ZERO
+        cmd 'tick freeze'
+        cmd 'execute store result score start sut run time query gametime'
+        cmd 'gamerule minecraft:max_snow_accumulation_height 1'
+        cmd 'time query gametime'
+        cmd 'execute store result score paused sut run time query gametime'
+        check 'if score paused sut = start sut if blocks 3312 136 -4880 3343 136 -4849 3312 160 -4880 all' FROZEN
+        cmd 'tick step 1'
+        cmd 'execute store result score stepped sut run time query gametime'
+        cmd 'scoreboard players operation stepped sut -= start sut'
+        check 'if score stepped sut matches 1' ONE_TICK
+        cmd 'tick unfreeze'
+        cmd 'tick sprint 500t'
+        settle 8
+        cmd 'gamerule minecraft:random_tick_speed 0'
+        cmd 'execute store result score active sut run fill 3312 136 -4880 3343 136 -4849 minecraft:air replace minecraft:snow[layers=1]'
+        check 'if score active sut matches 100..1024 if blocks 3312 136 -4880 3343 136 -4849 3312 160 -4880 all' RESUMED
+        cmd 'forceload remove all'
+        cmd 'tick sprint 700t'
+        settle 8
+        check 'unless loaded 3312 136 -4880 unless loaded 3343 136 -4849' UNLOADED
+        cmd 'gamerule minecraft:random_tick_speed 48'
+        cmd 'tick sprint 1000t'
+        settle 8
+        check 'unless loaded 3312 136 -4880 unless loaded 3343 136 -4849' STILL_UNLOADED
+        cmd 'gamerule minecraft:random_tick_speed 0'
+        cmd 'weather clear'
+        cmd 'forceload add 3312 -4880 3359 -4833'
+        settle 8
+        check 'if loaded 3312 136 -4880 if blocks 3312 136 -4880 3343 136 -4849 3312 160 -4880 all if block 3312 141 -4880 minecraft:snow' NO_CATCHUP
+    fi
+elif [[ $mode != baseline ]]; then
+    # A pre-covered half and a bare half. Keep a second cold biome as a
+    # positive control even when snowy taiga is filtered.
+    field mixed 3327
+    cmd 'weather rain'
+    settle 3
+    cmd 'gamerule minecraft:random_tick_speed 12'
+    cmd 'tick sprint 1000t'
+    settle 8
+    cmd 'gamerule minecraft:random_tick_speed 0'
+    cmd 'weather clear'
+    # Count actual one-layer snow in each region after the storm. Only
+    # consume a region once, and exclude transition columns at biome edges.
+    for area in '3314 3325 -4878 -4867 CAPPED' '3330 3341 -4878 -4867 BARE' '3314 3325 -4862 -4851 SECOND' '3330 3341 -4862 -4851 FRESH'; do
+        read -r x0 x1 z0 z1 label <<< "$area"
+        if [[ $storm == false || ( $mode == excluded && $z0 == -4878 ) ]]; then
+            check "if blocks $x0 136 $z0 $x1 136 $z1 $x0 160 $z0 all" "EMPTY_$label"
+        else
+            cmd "execute store result score $label sut run fill $x0 136 $z0 $x1 136 $z1 minecraft:air replace minecraft:snow[layers=1]"
+            check "if score $label sut matches 20..144" "SNOW_$label"
+        fi
+    done
+    cmd 'execute store result score vanilla sut run fill 3330 141 -4878 3341 141 -4867 minecraft:air replace minecraft:snow'
+    check 'if score vanilla sut matches 20..144' VANILLA_CANOPY
+fi
+marrow-fleet "${args[@]}"

@@ -1,0 +1,70 @@
+namespace snow_under_trees
+
+// Seed missing keys once in the server's own .bcfg file. An explicit empty
+// exclusion list is a valid setting, distinct from a missing key.
+priv fn seed_defaults() needs { marrow.Save } {
+    let missing = "\u{1f}"
+    let changed = false
+    for key in ["enable_biome_feature", "enable_when_snowing", "filtered_biomes"] {
+        if marrow.Save.cfg_get(key, missing) == missing {
+            marrow.Save.cfg_set(key, if key == "filtered_biomes" { "[]" } else { "true" })
+            changed = true
+        }
+    }
+    if changed { let _ = marrow.Save.cfg_flush() }
+}
+
+priv fn read_rules() -> Rules needs { marrow.Core, marrow.Save } {
+    let .Some(excluded) = exclusions(marrow.Save.cfg_get("filtered_biomes", "[]")) else {
+        marrow.Core.log(.Warn, "Invalid filtered_biomes. Snow placement is paused until the list is fixed.")
+        return Rules { generate: false, snowfall: false, excluded: Set.new<u64>() }
+    }
+    Rules {
+        generate: marrow.cfg_bool("enable_biome_feature", true)
+        snowfall: marrow.cfg_bool("enable_when_snowing", true)
+        excluded: move excluded
+    }
+}
+
+// Spawn chunks can be promoted before WorldLoad. Respect the file there too.
+priv fn claim_rules() -> Option<marrow.StateLease<Rules>> needs { marrow.Core, marrow.Save } {
+    match marrow.state_try_claim_server<Rules>() {
+        .Ready { lease } => .Some(move lease),
+        .Busy => .None,
+        .Missing => marrow.state_init_domain<Rules>(marrow.STATE_DOMAIN_SERVER, read_rules()),
+    }
+}
+
+priv fn watch(enabled: bool) needs { marrow.Core, marrow.WorldWrite } {
+    if !marrow.WorldWrite.random_tick_watch(marrow.channel_hash("minecraft:snow"), enabled) && enabled {
+        marrow.Core.log(.Warn, "Snow random tick watch unavailable. Covered canopies will wait for a new snow placement.")
+    }
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
+    seed_defaults()
+    let rules = read_rules()
+    let want = rules.snowfall
+    let count = rules.excluded.len()
+    marrow.Core.log(.Info, "Generation=${rules.generate} snowfall=$want excluded=$count")
+    if marrow.state_init_domain<Rules>(marrow.STATE_DOMAIN_SERVER, move rules) is .Some(lease) {
+        marrow.state_release(move lease)
+        watch(want)
+    }
+}
+
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    // Host configuration also changes during startup and shutdown. Each world
+    // receives a fresh registration in on_world_load.
+    if marrow.WorldRead.server_tick_state() is .None { return }
+    let .Ready { lease } = marrow.state_try_claim_server<Rules>() else { return }
+    let old = lease.value.snowfall
+    lease.value = read_rules()
+    let want = lease.value.snowfall
+    marrow.state_release(move lease)
+    if old != want { watch(want) }
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<Rules>()
+}
