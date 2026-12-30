@@ -1,0 +1,45 @@
+{
+  "repository": "FloorIsGround/marrow-snow-under-trees",
+  "module": ".",
+  "name": "Snow Under Trees",
+  "id": "snow-under-trees",
+  "version": "0.1.1",
+  "side": "server",
+  "install": "Server or single-player host",
+  "sdk": "^0.3.25",
+  "caps": [
+    "WorldRead",
+    "WorldWrite",
+    "Gen",
+    "Save"
+  ],
+  "license": "MIT",
+  "definitions": {},
+  "upstream": "https://www.curseforge.com/minecraft/mc-mods/snow-under-trees/files/6751711",
+  "proof": "https://github.com/bl4ckscor3/SnowUnderTrees/blob/1.20/LICENSE",
+  "upstream_license": "MIT",
+  "source_commit": "efbebedcfce6d08765d6c6e83feeaac795100002",
+  "shots": [
+    {
+      "id": "canopy",
+      "title": "Snow covers the ground directly beneath both spruce canopies.",
+      "before": "bare"
+    },
+    {
+      "id": "snowing",
+      "title": "Snowfall in a spruce grove with low branches."
+    },
+    {
+      "id": "bare",
+      "title": "The same grove before the storm."
+    }
+  ],
+  "client_checks": 360,
+  "reference": "Snow Under Trees 1.4.12",
+  "authors": "bl4ckscor3",
+  "summary": "Snow settles under trees when you explore new snowy forests and when a snowstorm reaches existing terrain.",
+  "use": "Look under a spruce canopy after a storm. Shovel a patch and snow can return the next time it snows.",
+  "limit": "The port places a single layer on suitable ground in empty spaces. The gallery uses accelerated weather checks. Compatibility with Stitched Snow is untested.",
+  "credit": "The MIT notice credits the original author. The ground cover uses ordinary Minecraft snow.",
+  "check": "The client verified bare ground followed by one snow layer and snowy grass on two sides of the path under intact spruce leaves."
+}

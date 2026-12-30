@@ -1,0 +1,17 @@
+{
+  "layers": [
+    {
+      "kind": "code",
+      "file": "snow-under-trees-0.1.1.marrow",
+      "blake3": "cd3cc4a13512eeb470c59f90b40b8aa309796da76440f53bc4eb592ee1e530b5",
+      "size": 12888,
+      "entries": 11,
+      "sha256": "bdb71e7de0d0f927691f16d244c1b644ea2d1eec2dd658322a3fb113c9d81e71"
+    }
+  ],
+  "gameplay_sha256": {
+    "canopy": "ac7cff1e85ee37d56024f27052fdf0c71ebffa18b59e8e95bc3e18d36028b23d",
+    "snowing": "bcdef968a14b9abef728f48cb912dbf45c7cb71c0fa6ef9fb2ef5cad696f886a",
+    "bare": "bb36179d73fbb273253a8cd437a1727c3bc6c885fd86ce43cab94bb88efa5c63"
+  }
+}

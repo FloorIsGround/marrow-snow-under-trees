@@ -4,6 +4,26 @@ An unofficial server-side port inspired by [bl4ckscor3’s Snow Under Trees](htt
 
 Built for **Minecraft Java 26.4.1**, [Marrow 0.3.25](https://github.com/MarrowMC/marrow/releases/tag/v0.3.25) and [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The mod ID is `snow-under-trees`. It runs on dedicated and integrated servers. It adds no blocks, textures, menus or runtime dependencies beyond Marrow.
 
+<!-- release-gallery -->
+![Snow covers the ground directly beneath both spruce canopies.](docs/media/canopy.png)
+
+[Download 0.1.1](https://github.com/FloorIsGround/marrow-snow-under-trees/releases/tag/v0.1.1) · Server or single-player host · [Release checks](release/README.md)
+
+<details>
+<summary>More gameplay screenshots</summary>
+
+![Snowfall in a spruce grove with low branches.](docs/media/snowing.png)
+
+Snowfall in a spruce grove with low branches.
+
+![The same grove before the storm.](docs/media/bare.png)
+
+The same grove before the storm.
+
+</details>
+
+<!-- /release-gallery -->
+
 ## Multiplayer
 
 Install the mod on the server for multiplayer. It can also stay in a client pack used for both single-player and multiplayer. Version 0.1.1 skips server watch registration and configuration changes on remote connections. Marrow 0.3.25 can send the world-load callback to clients that carry a server-only package.
