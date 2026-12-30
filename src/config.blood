@@ -41,7 +41,16 @@ priv fn watch(enabled: bool) needs { marrow.Core, marrow.WorldWrite } {
     }
 }
 
-pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
+// Marrow 0.3.25 can deliver WorldLoad on a remote client, even for a
+// server-only package. Only a local world can register random tick watches.
+// Keep the early startup path where the world identity is still unset.
+priv fn owns_world() -> bool needs { marrow.WorldRead } {
+    let source = marrow.WorldRead.world_identity().source
+    source == marrow.WORLD_SOURCE_LOCAL || source == marrow.WORLD_SOURCE_NONE
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    if !owns_world() { return }
     seed_defaults()
     let rules = read_rules()
     let want = rules.snowfall
@@ -54,6 +63,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
 }
 
 pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    if !owns_world() { return }
     // Host configuration also changes during startup and shutdown. Each world
     // receives a fresh registration in on_world_load.
     if marrow.WorldRead.server_tick_state() is .None { return }

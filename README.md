@@ -4,6 +4,10 @@ An unofficial server-side port inspired by [bl4ckscor3’s Snow Under Trees](htt
 
 Built for **Minecraft Java 26.4.1**, [Marrow 0.3.25](https://github.com/MarrowMC/marrow/releases/tag/v0.3.25) and [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The mod ID is `snow-under-trees`. It runs on dedicated and integrated servers. It adds no blocks, textures, menus or runtime dependencies beyond Marrow.
 
+## Multiplayer
+
+Install the mod on the server for multiplayer. It can also stay in a client pack used for both single-player and multiplayer. Version 0.1.1 skips server watch registration and configuration changes on remote connections. Marrow 0.3.25 can send the world-load callback to clients that carry a server-only package.
+
 ## Build and use
 
 With the matching Marrow SDK and Blood toolchain active, run these commands at the root of a clean checkout.
