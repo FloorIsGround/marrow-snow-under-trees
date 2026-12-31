@@ -1,7 +1,7 @@
 Mod {
     id: "snow-under-trees"
     name: "Snow Under Trees (Unofficial Marrow Port)"
-    version: "0.1.1"
+    version: "0.1.2"
     description: "A layer of vanilla snow beneath leaves in cold biomes, on new terrain and during snowfall."
     license: "MIT"
     authors: ["Snow Under Trees for Marrow contributors"]

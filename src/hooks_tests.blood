@@ -307,3 +307,51 @@ test "joining a remote world skips server watches and a later local load registe
         assert marrow.sim_random_tick_is_watched(s, target)
     }
 }
+
+test "modded snowy ground updates on generation and thick snow caps still fill below leaves" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        let mod_grass: u32 = 90u32
+        let mod_grass_snowy: u32 = 91u32
+        let thick_snow: u32 = 92u32
+        marrow.sim_register_block_state(s, mod_grass, "biomes:alpine_grass[snowy=false]", true, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+        marrow.sim_register_block_state(s, mod_grass_snowy, "biomes:alpine_grass[snowy=true]", false, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+        marrow.sim_register_block_state(s, thick_snow, "minecraft:snow[layers=8]", false, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+        on_world_load()
+        defer on_shutdown()
+
+        // Modded soil block with snowy=false updates to snowy=true on chunk generation.
+        marrow.WorldWrite.set_block(0, -1, 63, 0, mod_grass)
+        on_chunk_gen()
+        assert ground(-1) == LAYER
+        assert marrow.WorldRead.get_block(0, -1, 63, 0) == mod_grass_snowy
+
+        // Clear column -2 and put a motion-blocking 8-layer snow cap on leaves at y=70 (sky=71).
+        marrow.WorldWrite.set_block(0, -2, 64, 0, 0)
+        marrow.WorldWrite.set_block(0, -2, 70, 0, thick_snow)
+        marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, -2, 0, 71)
+        let rule = marrow.channel_hash("minecraft:max_snow_accumulation_height")
+        marrow.sim_set_game_rule_int(s, 0, rule, .Some(8))
+        let w = marrow.world_info_empty()
+        w.rain = 1.0f32
+        while !sample_cap(-2, 0, w.game_time) { w.game_time += 1 }
+        marrow.sim_set_world_info(s, 0, w)
+        on_block_random_tick(marrow.BlockRandomTickEvent {
+            dim: 0, x: -2, y: 70, z: 0, block_hash: marrow.channel_hash("minecraft:snow"), state_id: thick_snow
+        })
+        assert ground(-2) == LAYER
+
+        // A roof above the snow cap (sky=75) must still reject placement below leaves.
+        marrow.WorldWrite.set_block(0, -3, 64, 0, 0)
+        marrow.WorldWrite.set_block(0, -3, 70, 0, thick_snow)
+        marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, -3, 0, 75)
+        while !sample_cap(-3, 0, w.game_time) { w.game_time += 1 }
+        marrow.sim_set_world_info(s, 0, w)
+        on_block_random_tick(marrow.BlockRandomTickEvent {
+            dim: 0, x: -3, y: 70, z: 0, block_hash: marrow.channel_hash("minecraft:snow"), state_id: thick_snow
+        })
+        assert ground(-3) == 0
+    }
+}

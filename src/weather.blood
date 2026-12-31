@@ -9,11 +9,20 @@ priv fn snow_below(dim: i32, x: i32, y: i32, z: i32) needs {
     let .Some(tick) = marrow.WorldRead.server_tick_state() else { return }
     if !tick.runs_normally { return }
     let .Some(sky) = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z) else { return }
-    if sky != y { return }
+    let canopy_top = if sky == y {
+        y
+    } else if y < std.i32.MAX && sky == y + 1
+        && block_key(marrow.WorldRead.get_block(dim, x, y, z)) == marrow.channel_hash("minecraft:snow") {
+        // Multi-layer snow (e.g. layers=8 or motion-blocking snow caps) raises
+        // MOTION_BLOCKING one block above the snow layer itself.
+        y
+    } else {
+        return
+    }
     let .Some(ground) = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z) else { return }
-    if !canopy_gap(ground, sky) { return }
+    if !canopy_gap(ground, canopy_top) { return }
     let .Some(snow) = marrow.WorldRead.block_state_id("minecraft:snow") else { return }
-    let c = Column { dim: dim, x: x, z: z, ground: ground, sky: sky }
+    let c = Column { dim: dim, x: x, z: z, ground: ground, sky: canopy_top }
     if snow == 0 || candidate_support(c, lease.value) is .None { return }
     let required = marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_CAN_SURVIVE
     if (marrow.WorldRead.block_can_survive(dim, x, ground, z, snow) & required) == required {

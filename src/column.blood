@@ -58,12 +58,10 @@ priv fn candidate_support(c: Column, rules: Rules) -> Option<u32>
     .Some(pair[0u64])
 }
 
-// The generation write path skips the normal neighbor update. Only touch
-// the vanilla snowy flag and preserve the rest of the support's state.
-priv fn snowy_variant(state: u32, key: u64) -> Option<u32> needs { marrow.WorldRead } {
-    if key != marrow.channel_hash("minecraft:grass_block")
-        && key != marrow.channel_hash("minecraft:mycelium")
-        && key != marrow.channel_hash("minecraft:podzol") { return .None }
+// The generation write path skips the normal neighbor update. Set the snowy
+// flag on any vanilla or modded soil block that declares it, preserving the
+// rest of the support's state.
+priv fn snowy_variant(state: u32) -> Option<u32> needs { marrow.WorldRead } {
     let .Some(changed) = marrow.WorldRead.block_state_with(state, "snowy", "true") else { return .None }
     if state == changed { .None } else { .Some(changed) }
 }

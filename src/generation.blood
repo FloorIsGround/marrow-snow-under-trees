@@ -42,7 +42,7 @@ pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, 
         places[n * 3 + 2] = c.z
         states[n] = snow
         n += 1
-        if snowy_variant(support, key) is .Some(changed) {
+        if snowy_variant(support) is .Some(changed) {
             places[n * 3] = c.x
             places[n * 3 + 1] = ground - 1
             places[n * 3 + 2] = c.z
