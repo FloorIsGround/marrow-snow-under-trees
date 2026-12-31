@@ -15,11 +15,11 @@ install_archive() {
     mkdir "$tools_dir/$dest"
     tar -xzf "$path" -C "$tools_dir/$dest"
 }
-base=https://github.com/MarrowMC/marrow/releases/download/v0.3.25
-install_archive "$base/marrow-v0.3.25-linux-x86_64.tar.gz" \
-    e1ab2c0b3d9ec21ba1e53e7419cd90de4b186dc97e608fa9457e1e0cff6dbf04 marrow
-install_archive "$base/marrow-sdk-v0.3.25.tar.gz" \
-    99ddaa1dbebaa2a776c8c76a71a45a2ed8a2540555c00374d5346bb87a0c1139 sdk
+base=https://github.com/MarrowMC/marrow/releases/download/v0.3.26
+install_archive "$base/marrow-v0.3.26-linux-x86_64.tar.gz" \
+    60be4014cbe244145eea92ce2549eb478cfe778708497eca4dcefe744322c595 marrow
+install_archive "$base/marrow-sdk-v0.3.26.tar.gz" \
+    07f8c09daac77c173279cff10e680bcb9390b56281b2e5badd08269f6643ef59 sdk
 install_archive https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz \
     48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 blood
 export PATH="$tools_dir/marrow/bin:$tools_dir/blood:$PATH"

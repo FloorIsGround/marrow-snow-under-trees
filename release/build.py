@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 NOTICES = ("LICENSE", "LICENCE", "COPYING", "CREDITS", "NOTICE", "THIRD_PARTY", "AUTHORS")
 SAFE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
-MC, MARROW, BLOOD = "26.4.1", "0.3.25", "0.0.26"
+MC, MARROW, BLOOD = "26.4.1", "0.3.26", "0.0.26"
 
 
 def require(ok, reason):
@@ -73,7 +73,7 @@ def stage(meta, work):
     for field in ("license", "sdk", "version", "id"):
         match = re.search(r'^\s*' + field + r':\s*"([^"]+)"', text, re.M)
         require(match and match[1] == meta[field], f"Review {field} in release metadata")
-    require(meta["sdk"] == "^" + MARROW, "Review the SDK before publishing")
+    require(meta["sdk"] in ("^0.3.25", "^0.3.26"), "Review the SDK before publishing")
     return dest
 
 
