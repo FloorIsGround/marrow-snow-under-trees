@@ -1,5 +1,11 @@
 namespace snow_under_trees
 
+// Snapshot beats scalar get_block/get_blocks/light_at once a chunk has enough
+// canopy-gap columns to amortize one MCS1 copy (~10 us vs ~0.8 us/column).
+priv const SNAP_MIN_GAPS: u64 = 12u64
+priv const SNAP_INIT_BYTES: u64 = 65536u64
+priv const SNAP_MAX_BYTES: u64 = 524288u64
+
 // The two arrays hold the first open Y with and without foliage.
 priv fn surface_heights(dim: i32, coords: [i32], mut top: [Option<i32>], mut low: [Option<i32>]) -> bool
     needs { marrow.WorldRead } {
@@ -7,51 +13,284 @@ priv fn surface_heights(dim: i32, coords: [i32], mut top: [Option<i32>], mut low
         && marrow.WorldRead.heightmap_y_batch(dim, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, coords, mut low) == 256
 }
 
+priv fn ensure_snap_buf(mut buf: Vec<u8>, target: u64) {
+    if buf.len() < target {
+        buf = Vec.filled<u8>(target, 0u8)
+    }
+}
+
+priv fn fetch_chunk_snapshot(dim: i32, cx: i32, cz: i32, mut buf: Vec<u8>) -> u64
+    needs { marrow.WorldRead } {
+    ensure_snap_buf(mut buf, SNAP_INIT_BYTES)
+    let cap = buf.len()
+    let got = marrow.WorldRead.chunk_snapshot(dim, cx, cz, marrow.CHUNK_SNAPSHOT_NO_BIOMES, mut buf.view_of_mut())
+    if got <= 0i64 { return 0u64 }
+    let need = got.to_u64()
+    if need <= cap { return need }
+    if need > SNAP_MAX_BYTES { return 0u64 }
+    ensure_snap_buf(mut buf, need)
+    let got2 = marrow.WorldRead.chunk_snapshot(dim, cx, cz, marrow.CHUNK_SNAPSHOT_NO_BIOMES, mut buf.view_of_mut())
+    if got2 > 0i64 && got2.to_u64() <= buf.len() { got2.to_u64() } else { 0u64 }
+}
+
+priv fn section_lookup(
+    reader: marrow.Mcs1Reader,
+    snap: [u8],
+    min_sy: i32,
+    sections: [Option<marrow.Mcs1Section>],
+    sy: i32
+) -> Option<marrow.Mcs1Section> {
+    let off = sy - min_sy
+    if off >= 0i32 && off < 64i32 {
+        return sections[off.to_u64()]
+    }
+    if sy < std.i16.MIN.to_i32() || sy > std.i16.MAX.to_i32() { return .None }
+    marrow.Mcs1Reader.find_section(reader, snap, sy.to_i16())
+}
+
+priv fn snap_block(
+    reader: marrow.Mcs1Reader,
+    snap: [u8],
+    min_sy: i32,
+    sections: [Option<marrow.Mcs1Section>],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    lx: u32,
+    lz: u32
+) -> u32 needs { marrow.WorldRead } {
+    let sy = y >> 4i32
+    let ly = (y & 15i32).to_u32()
+    if section_lookup(reader, snap, min_sy, sections, sy) is .Some(sec) {
+        if marrow.Mcs1Section.state_at(sec, snap, lx, ly, lz) is .Some(st) {
+            return st
+        }
+    }
+    marrow.WorldRead.get_block(dim, x, y, z)
+}
+
+priv fn snap_block_light(
+    reader: marrow.Mcs1Reader,
+    snap: [u8],
+    min_sy: i32,
+    sections: [Option<marrow.Mcs1Section>],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    lx: u32,
+    lz: u32
+) -> u8 needs { marrow.WorldRead } {
+    let sy = y >> 4i32
+    let ly = (y & 15i32).to_u32()
+    if section_lookup(reader, snap, min_sy, sections, sy) is .Some(sec) {
+        return marrow.Mcs1Section.block_light_at(sec, snap, lx, ly, lz)
+    }
+    let (block_light, _) = marrow.WorldRead.light_at(dim, x, y, z)
+    block_light
+}
+
+priv fn emit_snow(
+    x: i32,
+    ground: i32,
+    z: i32,
+    snowy: u32,
+    mut snow: u32,
+    mut places: [i32],
+    mut states: [u32],
+    mut n: u64
+) -> bool needs { marrow.WorldRead } {
+    if snow == 0u32 {
+        let .Some(s) = marrow.WorldRead.block_state_id("minecraft:snow") else { return false }
+        if s == 0u32 { return false }
+        snow = s
+    }
+    places[n * 3u64] = x
+    places[n * 3u64 + 1u64] = ground
+    places[n * 3u64 + 2u64] = z
+    states[n] = snow
+    n += 1u64
+    if snowy != 0u32 {
+        places[n * 3u64] = x
+        places[n * 3u64 + 1u64] = ground - 1
+        places[n * 3u64 + 2u64] = z
+        states[n] = snowy
+        n += 1u64
+    }
+    true
+}
+
+priv fn scan_with_snapshot(
+    dim: i32,
+    rules: Rules,
+    coords: [i32],
+    top: [Option<i32>],
+    low: [Option<i32>],
+    gap_idx: [u8],
+    gap_count: u64,
+    snap: [u8],
+    mut cache: ChunkStateCache,
+    mut snow: u32,
+    mut places: [i32],
+    mut states: [u32]
+) -> Option<u64> needs { marrow.WorldRead, marrow.Data } {
+    let .Ok(reader) = marrow.Mcs1Reader.open(snap) else { return .None }
+    let min_sy = reader.header.min_section_y.to_i32()
+    let sections: [Option<marrow.Mcs1Section>; 64] = [.None; 64]
+    let cur = reader
+    while marrow.Mcs1Reader.remaining(cur) > 0u16 {
+        let .Ok(maybe_sec) = marrow.Mcs1Reader.next_section(mut cur, snap) else { return .None }
+        let .Some(sec) = maybe_sec else { break }
+        let off = sec.sy.to_i32() - min_sy
+        if off >= 0i32 && off < 64i32 {
+            sections[off.to_u64()] = .Some(sec)
+        }
+    }
+
+    let n = 0u64
+    for k in 0u64..gap_count {
+        let i = gap_idx[k].to_u64()
+        let .Some(ground) = low[i] else { continue }
+        let .Some(sky) = top[i] else { continue }
+        let x = coords[i * 2u64]
+        let z = coords[i * 2u64 + 1u64]
+        let lx = (i % 16u64).to_u32()
+        let lz = (i / 16u64).to_u32()
+
+        // In-memory snapshot checks eliminate occupied, unsupported, lit, and
+        // non-leaf columns before paying for biome_climate_at.
+        let at_ground = snap_block(reader, snap, min_sy, sections, dim, x, ground, z, lx, lz)
+        if at_ground != 0u32 { continue }
+        let support = snap_block(reader, snap, min_sy, sections, dim, x, ground - 1, z, lx, lz)
+        if support == 0u32 || support == marrow.BLOCK_UNLOADED { continue }
+        if snap_block_light(reader, snap, min_sy, sections, dim, x, ground, z, lx, lz) >= 10u8 { continue }
+        let leaf = snap_block(reader, snap, min_sy, sections, dim, x, sky - 1, z, lx, lz)
+        if leaf == 0u32 || leaf == marrow.BLOCK_UNLOADED { continue }
+        if cached_leaf_rejected(cache, leaf) || cached_support_rejected(cache, support) { continue }
+
+        let .Some(climate) = marrow.WorldRead.biome_climate_at(dim, x, ground, z) else { continue }
+        if !eligible_biome(rules, climate.biome_hash, climate.precipitation == marrow.PRECIP_SNOW) {
+            continue
+        }
+        if !is_leaf_cached(mut cache, leaf) { continue }
+        let (ok, snowy) = support_cached(mut cache, support)
+        if !ok { continue }
+        if !emit_snow(x, ground, z, snowy, mut snow, mut places, mut states, mut n) {
+            return .Some(0u64)
+        }
+    }
+    .Some(n)
+}
+
+priv fn scan_scalar(
+    dim: i32,
+    rules: Rules,
+    coords: [i32],
+    top: [Option<i32>],
+    low: [Option<i32>],
+    gap_idx: [u8],
+    gap_count: u64,
+    mut cache: ChunkStateCache,
+    mut snow: u32,
+    mut places: [i32],
+    mut states: [u32]
+) -> u64 needs { marrow.WorldRead, marrow.Data } {
+    let n = 0u64
+    let pair = [0u32; 2]
+    for k in 0u64..gap_count {
+        let i = gap_idx[k].to_u64()
+        let .Some(ground) = low[i] else { continue }
+        let .Some(sky) = top[i] else { continue }
+        let x = coords[i * 2u64]
+        let z = coords[i * 2u64 + 1u64]
+
+        if marrow.WorldRead.get_blocks(dim, x, ground - 1, z, 1, 2, 1, mut pair) != 2 { continue }
+        let support = pair[0u64]
+        if support == marrow.BLOCK_UNLOADED || support == 0u32 || pair[1u64] != 0u32 { continue }
+        let (block_light, _) = marrow.WorldRead.light_at(dim, x, ground, z)
+        if block_light >= 10u8 { continue }
+        if cached_support_rejected(cache, support) { continue }
+
+        let .Some(climate) = marrow.WorldRead.biome_climate_at(dim, x, ground, z) else { continue }
+        if !eligible_biome(rules, climate.biome_hash, climate.precipitation == marrow.PRECIP_SNOW) {
+            continue
+        }
+        let leaf = marrow.WorldRead.get_block(dim, x, sky - 1, z)
+        if !is_leaf_cached(mut cache, leaf) { continue }
+        let (ok, snowy) = support_cached(mut cache, support)
+        if !ok { continue }
+        if !emit_snow(x, ground, z, snowy, mut snow, mut places, mut states, mut n) {
+            return 0u64
+        }
+    }
+    n
+}
+
 // ChunkGen runs once on promotion of newly generated terrain. At this point
 // neighboring features are finished and both motion heightmaps are available.
 pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
-    let .Some(lease) = claim_rules() else { return }
+    let .Some(lease) = claim_state() else { return }
     defer marrow.state_release(move lease)
-    if !lease.value.generate { return }
+    if !lease.value.rules.generate { return }
     let ev = marrow.Core.event_context()
     if !marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz) { return }
-    let .Some(snow) = marrow.WorldRead.block_state_id("minecraft:snow") else { return }
-    if snow == 0 { return }
 
     let coords = [0i32; 512]
     for i in 0u64..256u64 {
-        coords[i * 2] = ev.cx * 16 + (i % 16).to_i32()
-        coords[i * 2 + 1] = ev.cz * 16 + (i / 16).to_i32()
+        coords[i * 2u64] = ev.cx * 16 + (i % 16u64).to_i32()
+        coords[i * 2u64 + 1u64] = ev.cz * 16 + (i / 16u64).to_i32()
     }
     let top: [Option<i32>; 256] = [.None; 256]
     let low: [Option<i32>; 256] = [.None; 256]
     if !surface_heights(ev.dim, coords, mut top, mut low) { return }
 
-    let places = [0i32; 1536]
-    let states = [0u32; 512]
-    let n = 0u64
+    let gap_idx = [0u8; 256]
+    let gap_count = 0u64
     for i in 0u64..256u64 {
         let .Some(ground) = low[i] else { continue }
         let .Some(sky) = top[i] else { continue }
-        let c = Column { dim: ev.dim, x: coords[i * 2], z: coords[i * 2 + 1], ground: ground, sky: sky }
-        let .Some(support) = candidate_support(c, lease.value) else { continue }
-        let key = block_key(support)
-        if !gen_support(support, key) { continue }
-        places[n * 3] = c.x
-        places[n * 3 + 1] = ground
-        places[n * 3 + 2] = c.z
-        states[n] = snow
-        n += 1
-        if snowy_variant(support) is .Some(changed) {
-            places[n * 3] = c.x
-            places[n * 3 + 1] = ground - 1
-            places[n * 3 + 2] = c.z
-            states[n] = changed
-            n += 1
+        if !canopy_gap(ground, sky) || ground == std.i32.MIN { continue }
+        gap_idx[gap_count] = i.to_u8()
+        gap_count += 1u64
+    }
+    if gap_count == 0u64 { return }
+
+    let cache = chunk_state_cache_new(
+        lease.value.tag_leaves,
+        lease.value.tag_cannot_support,
+        lease.value.tag_override_support,
+    )
+    let places = [0i32; 1536]
+    let states = [0u32; 512]
+    let snow = lease.value.snow_state
+    let n = 0u64
+    let used_snap = false
+
+    if gap_count >= SNAP_MIN_GAPS {
+        let snap_len = fetch_chunk_snapshot(ev.dim, ev.cx, ev.cz, mut lease.value.snap_buf)
+        if snap_len > 0u64 {
+            let snap = lease.value.snap_buf.view_of()[0u64..snap_len]
+            if scan_with_snapshot(
+                ev.dim, lease.value.rules, coords, top, low, gap_idx, gap_count, snap,
+                mut cache, mut snow, mut places, mut states
+            ) is .Some(count) {
+                n = count
+                used_snap = true
+            }
         }
     }
-    if n > 0 {
-        let written = marrow.WorldWrite.set_blocks(ev.dim, places[0u64..n * 3], states[0u64..n])
+    if !used_snap {
+        n = scan_scalar(
+            ev.dim, lease.value.rules, coords, top, low, gap_idx, gap_count,
+            mut cache, mut snow, mut places, mut states
+        )
+    }
+    if snow != 0u32 {
+        lease.value.snow_state = snow
+    }
+    if n > 0u64 {
+        let written = marrow.WorldWrite.set_blocks(ev.dim, places[0u64..n * 3u64], states[0u64..n])
         if written.to_u64() != n {
             marrow.Core.log(.Warn, "Generation accepted $written of $n block updates. Skipping the remainder.")
         }

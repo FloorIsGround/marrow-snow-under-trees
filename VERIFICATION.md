@@ -1,6 +1,20 @@
 # Verification
 
-The target is Minecraft Java 26.4.1 with Marrow 0.3.25 and Blood 0.0.26. All live worlds used disposable fleet slots. The test scripts and scenario carry a `.txt` suffix so an unpacked checkout passes Marrow’s sandbox. The scripts run on a Linux coordinator with Bash and GNU tools.
+The target is Minecraft Java 26.4.1 with Marrow 0.3.25+ (reproducible release build on Marrow 0.3.26 and Blood 0.0.26; live benchmarks also verified on Marrow 0.3.31). All live worlds used disposable fleet slots. The test scripts and scenario carry a `.txt` suffix so an unpacked checkout passes Marrow’s sandbox. The scripts run on a Linux coordinator with Bash and GNU tools.
+
+## Version 0.1.3 chunk-generation and snowfall hot-path optimization
+
+During chunk promotion (`on_chunk_gen`), non-canopy chunks now exit immediately after `heightmap_y_batch`. Chunks with at least 12 canopy-gap columns read blocks and block light in a single `MCS1` `chunk_snapshot(CHUNK_SNAPSHOT_NO_BIOMES)` call into a reusable server-state buffer, rejecting occupied ground, empty/unloaded supports, and high block light in memory before querying `biome_climate_at`. Exact per-column `biome_climate_at` is checked before any leaf tag or support lookup, and a stack-allocated per-chunk direct-mapped cache deduplicates `block_state_name`, `Data.tag_has`, `block_facts`, and `block_state_with` calls across repeated block states. `snow_below` and `on_block_random_tick` likewise check ground occupancy and block light before biome and leaf-tag queries, avoid re-resolving `minecraft:snow` on rejected columns, and skip redundant snow-cap block-key lookups on snow random ticks.
+
+- **Local and SimHost checks (Marrow 0.3.26 / Blood 0.0.26):** All 16 unit and SimHost tests pass (including new tests for full-chunk snapshot path with isolated single-column warm/snowy biome boundaries, scalar fallback below the snapshot threshold, and zero-gap chunks), `blood check`, `blood lint` (0 findings), `marrow check --sandbox --strict-wiring --blood`, `marrow pack`, `marrow fuse --compile --release --sandbox --check-sides`, `marrow fuzz` (100 runs / 6,000 steps / fault rate 0.1, 0 traps), 4,096 VM fuzz cases for `canopy_gap`, and 1,024 native fuzz seeds for mixed canopies.
+- **Bit-for-bit live equivalence (MC 26.4.1 / Marrow 0.3.31, seed 42):** Side-by-side comparison of the previous and optimized `on_chunk_gen` scanners on live Overworld spawn and snowy taiga chunks reported 0 placement or state mismatches across all promoted chunks.
+- **Paired interleaved live benchmark (MC 26.4.1 / Marrow 0.3.31, seed 42, 8 alternating rounds per chunk after 1 warmup round, 0 errors across 18 chunks):**
+  - Warm forest chunks (`n == 0`, 8 chunks): **258.4 µs → 63.8 µs** median (**4.05×** faster, −75.3%; mean **287.3 µs → 92.9 µs**).
+  - Snowy and boundary forest chunks (`n > 0`, 10 chunks): **490.7 µs → 116.2 µs** median (**4.22×** faster, −76.3%; mean **561.4 µs → 170.3 µs**; max **1,170.1 µs → 673.4 µs**).
+- **Single-shot live chunk promotion (MC 26.4.1 / Marrow 0.3.31, seed 42, first-pass promotion):**
+  - Warm spawn forest (18 matched steady-state chunks): **534.1 µs → 181.7 µs** median (**2.94×** total; post-heightmap loop **446.9 µs → 124.1 µs**, **3.60×**).
+  - Warm taiga-adjacent forest (6 matched chunks): **644.4 µs → 237.5 µs** median (**2.71×** total).
+  - Snowy and boundary forest (11 matched chunks): **925.8 µs → 356.8 µs** median (**2.59×**), mean **1,991.2 µs → 536.4 µs** (**3.71×**).
 
 ## Version 0.1.1 multiplayer regression
 

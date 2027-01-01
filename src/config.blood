@@ -26,12 +26,43 @@ priv fn read_rules() -> Rules needs { marrow.Core, marrow.Save } {
     }
 }
 
+priv struct ServerState {
+    pub rules: Rules
+    pub snow_state: u32
+    pub snow_hash: u64
+    pub max_snow_rule: u64
+    pub tag_leaves: u64
+    pub tag_cannot_support: u64
+    pub tag_override_support: u64
+    pub snap_buf: Vec<u8>
+}
+
+priv fn make_server_state(move rules: Rules) -> ServerState {
+    ServerState {
+        rules: move rules
+        snow_state: 0u32
+        snow_hash: marrow.channel_hash("minecraft:snow")
+        max_snow_rule: marrow.channel_hash("minecraft:max_snow_accumulation_height")
+        tag_leaves: marrow.channel_hash("minecraft:leaves")
+        tag_cannot_support: marrow.channel_hash("minecraft:cannot_support_snow_layer")
+        tag_override_support: marrow.channel_hash("minecraft:support_override_snow_layer")
+        snap_buf: Vec.new<u8>()
+    }
+}
+
+priv fn resolve_snow_state(mut state: ServerState) -> u32 needs { marrow.WorldRead } {
+    if state.snow_state != 0u32 { return state.snow_state }
+    let .Some(snow) = marrow.WorldRead.block_state_id("minecraft:snow") else { return 0u32 }
+    state.snow_state = snow
+    snow
+}
+
 // Spawn chunks can be promoted before WorldLoad. Respect the file there too.
-priv fn claim_rules() -> Option<marrow.StateLease<Rules>> needs { marrow.Core, marrow.Save } {
-    match marrow.state_try_claim_server<Rules>() {
+priv fn claim_state() -> Option<marrow.StateLease<ServerState>> needs { marrow.Core, marrow.Save } {
+    match marrow.state_try_claim_server<ServerState>() {
         .Ready { lease } => .Some(move lease),
         .Busy => .None,
-        .Missing => marrow.state_init_domain<Rules>(marrow.STATE_DOMAIN_SERVER, read_rules()),
+        .Missing => marrow.state_init_domain<ServerState>(marrow.STATE_DOMAIN_SERVER, make_server_state(move read_rules())),
     }
 }
 
@@ -56,7 +87,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldRead, marro
     let want = rules.snowfall
     let count = rules.excluded.len()
     marrow.Core.log(.Info, "Generation=${rules.generate} snowfall=$want excluded=$count")
-    if marrow.state_init_domain<Rules>(marrow.STATE_DOMAIN_SERVER, move rules) is .Some(lease) {
+    if marrow.state_init_domain<ServerState>(marrow.STATE_DOMAIN_SERVER, make_server_state(move rules)) is .Some(lease) {
         marrow.state_release(move lease)
         watch(want)
     }
@@ -67,14 +98,15 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, ma
     // Host configuration also changes during startup and shutdown. Each world
     // receives a fresh registration in on_world_load.
     if marrow.WorldRead.server_tick_state() is .None { return }
-    let .Ready { lease } = marrow.state_try_claim_server<Rules>() else { return }
-    let old = lease.value.snowfall
-    lease.value = read_rules()
-    let want = lease.value.snowfall
+    let .Ready { lease } = marrow.state_try_claim_server<ServerState>() else { return }
+    let old = lease.value.rules.snowfall
+    lease.value.rules = read_rules()
+    lease.value.snow_state = 0u32
+    let want = lease.value.rules.snowfall
     marrow.state_release(move lease)
     if old != want { watch(want) }
 }
 
 pub fn on_shutdown() needs { marrow.Core } {
-    marrow.state_drop_server<Rules>()
+    marrow.state_drop_server<ServerState>()
 }

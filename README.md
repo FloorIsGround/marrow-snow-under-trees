@@ -7,7 +7,7 @@ Built for **Minecraft Java 26.4.1**, [Marrow 0.3.25](https://github.com/MarrowMC
 <!-- release-gallery -->
 ![Snow covers the ground directly beneath both spruce canopies.](docs/media/canopy.png)
 
-[Download 0.1.2](https://github.com/FloorIsGround/marrow-snow-under-trees/releases/tag/v0.1.2) · Server or single-player host · [Release checks](release/README.md)
+[Download 0.1.3](https://github.com/FloorIsGround/marrow-snow-under-trees/releases/tag/v0.1.3) · Server or single-player host · [Release checks](release/README.md)
 
 <details>
 <summary>More gameplay screenshots</summary>

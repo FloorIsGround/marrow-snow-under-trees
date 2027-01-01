@@ -2,11 +2,11 @@
   "layers": [
     {
       "kind": "code",
-      "file": "snow-under-trees-0.1.2.marrow",
-      "blake3": "1bcbae43cfbb107ac8228e2b57b1d19ee1af4baa51dcd5f8da933ec8f8b947d2",
-      "size": 13372,
+      "file": "snow-under-trees-0.1.3.marrow",
+      "blake3": "2a3e2c88ee7a34e645d6d880fe6876600274a9f18867c8257039eb8c3da1a00b",
+      "size": 17212,
       "entries": 11,
-      "sha256": "ad4c9794e3bf16b7f3e37cbb03634bbae1ba32f007fdb9b048ef2aac0e88f094"
+      "sha256": "c5fcfad188ba9e215f470ea3eef75474299635be8255470f439e747457e6387f"
     }
   ],
   "gameplay_sha256": {

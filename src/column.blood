@@ -9,8 +9,50 @@ priv struct Column {
     pub sky: i32
 }
 
+priv const LEAF_UNKNOWN: u8 = 0u8
+priv const LEAF_NO: u8 = 1u8
+priv const LEAF_YES: u8 = 2u8
+
+priv const SUPPORT_UNKNOWN: u8 = 0u8
+priv const SUPPORT_NO: u8 = 1u8
+priv const SUPPORT_YES: u8 = 2u8
+priv const SUPPORT_SNOWY: u8 = 3u8
+
+// Per-chunk direct-mapped state cache (stack-allocated, zero heap allocations).
+// Avoids repeated block_state_name, Data.tag_has, block_facts, and block_state_with
+// host queries for identical block states across a chunk, while staying fresh on
+// any datapack tag reload between chunks.
+priv struct ChunkStateCache {
+    pub tag_leaves: u64
+    pub tag_cannot_support: u64
+    pub tag_override_support: u64
+    pub leaf_keys: [u32; 64]
+    pub leaf_vals: [u8; 64]
+    pub sup_keys: [u32; 64]
+    pub sup_vals: [u8; 64]
+    pub sup_snowy: [u32; 64]
+}
+
+priv fn chunk_state_cache_new(tag_leaves: u64, tag_cannot_support: u64, tag_override_support: u64) -> ChunkStateCache {
+    ChunkStateCache {
+        tag_leaves: tag_leaves
+        tag_cannot_support: tag_cannot_support
+        tag_override_support: tag_override_support
+        leaf_keys: [0u32; 64]
+        leaf_vals: [0u8; 64]
+        sup_keys: [0u32; 64]
+        sup_vals: [0u8; 64]
+        sup_snowy: [0u32; 64]
+    }
+}
+
+priv fn state_cache_slot(state: u32) -> u64 {
+    ((state ^ (state >> 10u32)) & 63u32).to_u64()
+}
+
 // The SDK returns the full state spelling. Tags use only its registry ID.
 priv fn block_key(state: u32) -> u64 needs { marrow.WorldRead } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return 0u64 }
     let buf: [u8; 512] = [0u8; 512]
     let n = marrow.WorldRead.block_state_name(state, mut buf)
     if n <= 0 || n > 512 { return 0u64 }
@@ -19,43 +61,24 @@ priv fn block_key(state: u32) -> u64 needs { marrow.WorldRead } {
     std.hash.xxh64(buf[0u64..end], 0u64)
 }
 
-priv fn tagged(key: u64, tag: str) -> bool needs { marrow.Data } {
-    key != 0 && marrow.Data.tag_has(std.hash.xxh64(tag, 0u64), resource.key_from_bits(key))
+priv fn tagged_hash(key: u64, tag_hash: u64) -> bool needs { marrow.Data } {
+    key != 0u64 && marrow.Data.tag_has(tag_hash, resource.key_from_bits(key))
 }
 
 // During promotion a live canSurvive query may wait on this same unfinished
 // chunk. Reproduce the snow support rule from registry facts and block tags.
-priv fn gen_support(state: u32, key: u64) -> bool needs { marrow.WorldRead, marrow.Data } {
+priv fn gen_support(state: u32, key: u64, tag_cannot: u64, tag_override: u64) -> bool
+    needs { marrow.WorldRead, marrow.Data } {
+    if key == 0u64 { return false }
     let facts = [marrow.block_facts_empty()]
     if marrow.WorldRead.block_facts([state], mut facts) != 1 { return false }
     let flags = facts[0u64].flags
     if (flags & marrow.BLOCK_KNOWN) == 0 { return false }
-    key != 0 && support_ok((flags & marrow.BLOCK_STURDY_UP) != 0,
-        tagged(key, "minecraft:cannot_support_snow_layer"),
-        tagged(key, "minecraft:support_override_snow_layer"))
-}
-
-priv fn candidate_support(c: Column, rules: Rules) -> Option<u32>
-    needs { marrow.WorldRead, marrow.Data } {
-    if !canopy_gap(c.ground, c.sky) || c.ground == std.i32.MIN { return .None }
-
-    // Two motion heightmaps skip trunks and roofs. Verify the actual canopy
-    // as well, because packs may provide custom heightmap tags.
-    let leaf = marrow.WorldRead.get_block(c.dim, c.x, c.sky - 1, c.z)
-    if !tagged(block_key(leaf), "minecraft:leaves") { return .None }
-    let pair = [0u32; 2]
-    if marrow.WorldRead.get_blocks(c.dim, c.x, c.ground - 1, c.z, 1, 2, 1, mut pair) != 2 {
-        return .None
-    }
-    // Require real, empty air. Keep plants, fluids, builds and existing snow.
-    if pair[0u64] == marrow.BLOCK_UNLOADED || pair[0u64] == 0 || pair[1u64] != 0 { return .None }
-    let .Some(climate) = marrow.WorldRead.biome_climate_at(c.dim, c.x, c.ground, c.z) else { return .None }
-    if !eligible_biome(rules, climate.biome_hash, climate.precipitation == marrow.PRECIP_SNOW) {
-        return .None
-    }
-    let (block_light, _) = marrow.WorldRead.light_at(c.dim, c.x, c.ground, c.z)
-    if block_light >= 10 { return .None }
-    .Some(pair[0u64])
+    let sturdy = (flags & marrow.BLOCK_STURDY_UP) != 0
+    let denied = tagged_hash(key, tag_cannot)
+    if denied { return false }
+    let allowed = if sturdy { false } else { tagged_hash(key, tag_override) }
+    support_ok(sturdy, denied, allowed)
 }
 
 // The generation write path skips the normal neighbor update. Set the snowy
@@ -64,4 +87,80 @@ priv fn candidate_support(c: Column, rules: Rules) -> Option<u32>
 priv fn snowy_variant(state: u32) -> Option<u32> needs { marrow.WorldRead } {
     let .Some(changed) = marrow.WorldRead.block_state_with(state, "snowy", "true") else { return .None }
     if state == changed { .None } else { .Some(changed) }
+}
+
+priv fn cached_leaf_rejected(cache: ChunkStateCache, state: u32) -> bool {
+    let idx = state_cache_slot(state)
+    cache.leaf_vals[idx] == LEAF_NO && cache.leaf_keys[idx] == state
+}
+
+priv fn cached_support_rejected(cache: ChunkStateCache, state: u32) -> bool {
+    let idx = state_cache_slot(state)
+    cache.sup_vals[idx] == SUPPORT_NO && cache.sup_keys[idx] == state
+}
+
+priv fn is_leaf_cached(mut cache: ChunkStateCache, state: u32) -> bool
+    needs { marrow.WorldRead, marrow.Data } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return false }
+    let idx = state_cache_slot(state)
+    let entry = cache.leaf_vals[idx]
+    if entry != LEAF_UNKNOWN && cache.leaf_keys[idx] == state {
+        return entry == LEAF_YES
+    }
+    let yes = tagged_hash(block_key(state), cache.tag_leaves)
+    cache.leaf_keys[idx] = state
+    cache.leaf_vals[idx] = if yes { LEAF_YES } else { LEAF_NO }
+    yes
+}
+
+priv fn support_cached(mut cache: ChunkStateCache, state: u32) -> (bool, u32)
+    needs { marrow.WorldRead, marrow.Data } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return (false, 0u32) }
+    let idx = state_cache_slot(state)
+    let entry = cache.sup_vals[idx]
+    if entry != SUPPORT_UNKNOWN && cache.sup_keys[idx] == state {
+        return (entry >= SUPPORT_YES, if entry == SUPPORT_SNOWY { cache.sup_snowy[idx] } else { 0u32 })
+    }
+    let key = block_key(state)
+    let ok = gen_support(state, key, cache.tag_cannot_support, cache.tag_override_support)
+    cache.sup_keys[idx] = state
+    if !ok {
+        cache.sup_vals[idx] = SUPPORT_NO
+        cache.sup_snowy[idx] = 0u32
+        return (false, 0u32)
+    }
+    if snowy_variant(state) is .Some(changed) {
+        cache.sup_vals[idx] = SUPPORT_SNOWY
+        cache.sup_snowy[idx] = changed
+        (true, changed)
+    } else {
+        cache.sup_vals[idx] = SUPPORT_YES
+        cache.sup_snowy[idx] = 0u32
+        (true, 0u32)
+    }
+}
+
+priv fn candidate_support(c: Column, rules: Rules, tag_leaves: u64) -> Option<u32>
+    needs { marrow.WorldRead, marrow.Data } {
+    if !canopy_gap(c.ground, c.sky) || c.ground == std.i32.MIN { return .None }
+
+    // Check ground occupancy and block light via fast mirror reads before
+    // querying biome climate or resolving leaf block tags.
+    let pair = [0u32; 2]
+    if marrow.WorldRead.get_blocks(c.dim, c.x, c.ground - 1, c.z, 1, 2, 1, mut pair) != 2 {
+        return .None
+    }
+    // Require real, empty air. Keep plants, fluids, builds and existing snow.
+    if pair[0u64] == marrow.BLOCK_UNLOADED || pair[0u64] == 0u32 || pair[1u64] != 0u32 { return .None }
+    let (block_light, _) = marrow.WorldRead.light_at(c.dim, c.x, c.ground, c.z)
+    if block_light >= 10 { return .None }
+    let .Some(climate) = marrow.WorldRead.biome_climate_at(c.dim, c.x, c.ground, c.z) else { return .None }
+    if !eligible_biome(rules, climate.biome_hash, climate.precipitation == marrow.PRECIP_SNOW) {
+        return .None
+    }
+    // Two motion heightmaps skip trunks and roofs. Verify the actual canopy
+    // as well, because packs may provide custom heightmap tags.
+    let leaf = marrow.WorldRead.get_block(c.dim, c.x, c.sky - 1, c.z)
+    if !tagged_hash(block_key(leaf), tag_leaves) { return .None }
+    .Some(pair[0u64])
 }

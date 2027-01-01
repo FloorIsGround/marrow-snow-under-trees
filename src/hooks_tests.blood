@@ -355,3 +355,118 @@ test "modded snowy ground updates on generation and thick snow caps still fill b
         assert ground(-3) == 0
     }
 }
+
+test "snapshot path preserves single-column biome boundaries, light cutoffs and cached states" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        let leaf2: u32 = 30u32
+        let mod_grass: u32 = 90u32
+        let mod_grass_snowy: u32 = 91u32
+        marrow.sim_register_block_state(s, leaf2, "orchard:larch[distance=2]", true, 0, 1.0f32, [])
+        marrow.sim_register_block_state(s, mod_grass, "biomes:alpine_grass[snowy=false]", true, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+        marrow.sim_register_block_state(s, mod_grass_snowy, "biomes:alpine_grass[snowy=true]", false, marrow.BLOCK_STURDY_UP, 1.0f32, [])
+        on_world_load()
+        defer on_shutdown()
+
+        let snowy = marrow.biome_climate_empty()
+        snowy.precipitation = marrow.PRECIP_SNOW
+        snowy.biome_hash = marrow.channel_hash("land:frost")
+        let warm = marrow.biome_climate_empty()
+        warm.precipitation = marrow.PRECIP_RAIN
+        warm.biome_hash = marrow.channel_hash("land:summer")
+
+        // Fill an entire 16x16 chunk (256 canopy-gap columns -> snapshot path).
+        // West half (lx < 8) is warm except one isolated snowy column at (-14, 5).
+        // East half (lx >= 8) is snowy except one isolated warm column at (-5, 5).
+        for lz in 0i32..16i32 {
+            for lx in 0i32..16i32 {
+                let x = -16 + lx
+                let z = lz
+                let leaf = if (lx + lz) % 2 == 0 { LEAF } else { leaf2 }
+                let sup = if lx == 12 { mod_grass } else if lx == 13 { MUD } else if lx == 14 { ICE } else if lx == 15 { SLAB } else { GRASS }
+                marrow.WorldWrite.set_block(0, x, 63, z, sup)
+                marrow.WorldWrite.set_block(0, x, 64, z, 0u32)
+                marrow.WorldWrite.set_block(0, x, 69, z, leaf)
+                marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z, 70)
+                marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z, 64)
+                let is_snow_col = (lx >= 8 && !(x == -5 && z == 5)) || (x == -14 && z == 5)
+                marrow.sim_set_biome_climate(s, 0, x, 64, z, if is_snow_col { snowy } else { warm })
+            }
+        }
+        // Special cases inside the snowy half: fake leaf roof, occupied ground, light cutoff 9 vs 10.
+        marrow.WorldWrite.set_block(0, -8, 69, 2, ROOF)
+        marrow.WorldWrite.set_block(0, -8, 64, 3, ROOF)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.dims[0u64].lights.insert(marrow.pack_block_pos(-8, 64, 4), 10u8)
+            st.dims[0u64].lights.insert(marrow.pack_block_pos(-8, 64, 5), 9u8)
+        })
+
+        on_chunk_gen()
+
+        for lz in 0i32..16i32 {
+            for lx in 0i32..16i32 {
+                let x = -16 + lx
+                let z = lz
+                let got_g = marrow.WorldRead.get_block(0, x, 64, z)
+                let got_s = marrow.WorldRead.get_block(0, x, 63, z)
+                if x == -8 && z == 3 {
+                    assert got_g == ROOF
+                    continue
+                }
+                let is_snow_col = (lx >= 8 && !(x == -5 && z == 5)) || (x == -14 && z == 5)
+                let bad_support = lx == 14 || lx == 15
+                let blocked = (x == -8 && z == 2) || (x == -8 && z == 4)
+                let want_snow = is_snow_col && !bad_support && !blocked
+                assert got_g == (if want_snow { LAYER } else { 0u32 })
+                if want_snow && lx == 12 {
+                    assert got_s == mod_grass_snowy
+                } else if want_snow && lx != 13 {
+                    assert got_s == WHITE
+                }
+            }
+        }
+    }
+}
+
+test "scalar path below snapshot threshold and zero-gap chunks match generation rules" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fixture(s)
+        on_world_load()
+        defer on_shutdown()
+
+        // Collapse all 16 fixture columns to open sky (zero canopy gaps).
+        for x in -16i32..0i32 {
+            marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, x, 0, 64)
+        }
+        on_chunk_gen()
+        for x in -16i32..0i32 {
+            assert ground(x) == 0u32
+        }
+
+        // Open exactly 6 canopy-gap columns (< SNAP_MIN_GAPS) with mixed biomes/supports.
+        let warm = marrow.biome_climate_empty()
+        warm.precipitation = marrow.PRECIP_RAIN
+        warm.biome_hash = marrow.channel_hash("land:summer")
+        for x in -6i32..0i32 {
+            marrow.sim_set_heightmap_y(s, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, x, 0, 70)
+        }
+        marrow.sim_set_biome_climate(s, 0, -2, 64, 0, warm)
+        marrow.WorldWrite.set_block(0, -3, 69, 0, ROOF)
+        marrow.WorldWrite.set_block(0, -4, 63, 0, ICE)
+        marrow.WorldWrite.set_block(0, -5, 63, 0, MUD)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.dims[0u64].lights.insert(marrow.pack_block_pos(-6, 64, 0), 10u8)
+        })
+        on_chunk_gen()
+        assert ground(-1) == LAYER
+        assert marrow.WorldRead.get_block(0, -1, 63, 0) == WHITE
+        assert ground(-5) == LAYER
+        for x in [-2i32, -3i32, -4i32, -6i32] {
+            assert ground(x) == 0u32
+        }
+    }
+}
